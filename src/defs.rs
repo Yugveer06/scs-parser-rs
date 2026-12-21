@@ -1,0 +1,1265 @@
+use crate::archive::CombinedEntries;
+use crate::formats::pmg::{parse_model_pmg, ModelDescription};
+use crate::formats::ppd::{parse_prefab_ppd, PrefabDescription};
+use crate::sii::{parse_sii_to_json, snake_to_camel};
+use serde::ser::SerializeStruct;
+use serde::Serialize;
+use serde_json::{Map, Number, Value};
+// Deterministic hashers - see archive.rs.
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
+
+#[derive(Debug, Clone)]
+pub struct PrefabDescriptionPlus {
+    pub path: String,
+    pub prefab: PrefabDescription,
+}
+
+impl Serialize for PrefabDescriptionPlus {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        let mut st = s.serialize_struct("PrefabDescription", 8)?;
+        st.serialize_field("path", &self.path)?;
+        st.serialize_field("nodes", &self.prefab.nodes)?;
+        st.serialize_field("spawnPoints", &self.prefab.spawn_points)?;
+        st.serialize_field("mapPoints", &self.prefab.map_points)?;
+        st.serialize_field("triggerPoints", &self.prefab.trigger_points)?;
+        st.serialize_field("navCurves", &self.prefab.nav_curves)?;
+        st.serialize_field("navNodes", &self.prefab.nav_nodes)?;
+        st.serialize_field("semaphores", &self.prefab.semaphores)?;
+        st.end()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ModelDescriptionPlus {
+    pub path: String,
+    pub model: ModelDescription,
+}
+
+impl Serialize for ModelDescriptionPlus {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        let mut st = s.serialize_struct("ModelDescription", 5)?;
+        st.serialize_field("path", &self.path)?;
+        st.serialize_field("center", &self.model.center)?;
+        st.serialize_field("start", &self.model.start)?;
+        st.serialize_field("end", &self.model.end)?;
+        st.serialize_field("height", &self.model.height)?;
+        st.end()
+    }
+}
+
+#[derive(Default)]
+pub struct DefData {
+    pub cities: HashMap<String, Value>,
+    pub countries: HashMap<String, Value>,
+    pub companies: HashMap<String, Value>,
+    pub ferries: HashMap<String, Value>,
+    pub prefabs: HashMap<String, PrefabDescriptionPlus>,
+    pub road_looks: HashMap<String, Value>,
+    /// `traffic_lane.*` defs (class, speed, vehicle mask), as written in the game files.
+    pub traffic_lanes: HashMap<String, Value>,
+    pub signs: HashMap<String, Value>,
+    pub models: HashMap<String, ModelDescriptionPlus>,
+    pub vegetation: HashSet<String>,
+    pub viewpoints: HashMap<u64, String>,
+    pub achievements: HashMap<String, Value>,
+    pub routes: HashMap<String, Value>,
+    pub mileage_targets: HashMap<String, Value>,
+}
+
+fn as_str(v: Option<&Value>) -> String {
+    v.and_then(|v| v.as_str()).unwrap_or_default().to_string()
+}
+
+fn num(v: Option<&Value>) -> f64 {
+    match v {
+        Some(Value::Number(n)) => n.as_f64().unwrap_or(0.0),
+        Some(Value::String(s)) => s.parse().unwrap_or(0.0),
+        _ => 0.0,
+    }
+}
+
+fn numval(f: f64) -> Value {
+    Number::from_f64(f)
+        .map(Value::Number)
+        .unwrap_or(Value::Null)
+}
+
+fn u32v(v: Option<&Value>) -> u32 {
+    match v {
+        Some(Value::Number(n)) => n.as_u64().map(|n| n as u32).unwrap_or(0),
+        Some(Value::String(s)) => s.parse().unwrap_or(0),
+        _ => 0,
+    }
+}
+
+fn str_array(v: Option<&Value>) -> Vec<String> {
+    match v {
+        Some(Value::Array(arr)) => arr
+            .iter()
+            .filter_map(|e| e.as_str().map(|s| s.to_string()))
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn str_array_value(v: &[String]) -> Value {
+    Value::Array(v.iter().map(|s| Value::String(s.clone())).collect())
+}
+
+fn str_obj(v: &[String]) -> Value {
+    str_array_value(v)
+}
+
+// `laneOffsetsLeft`/`laneOffsetsRight` are arrays of [offset, ...] tuples in
+// the TS schema. The sii parser may produce flat numbers or tuples; in either
+// case, the first element of each tuple is what we want.
+fn lane_offset_firsts(v: Option<&Value>) -> Vec<f64> {
+    let mut out = Vec::new();
+    if let Some(Value::Array(arr)) = v {
+        for e in arr {
+            if let Some(tuple) = e.as_array() {
+                out.push(num(tuple.first()));
+            } else {
+                out.push(num(Some(e)));
+            }
+        }
+    }
+    out
+}
+
+pub fn parse_def_files(entries: &CombinedEntries, application: &str) -> DefData {
+    let mut def_data = DefData::default();
+    let def_dir = entries.get_directory("def");
+    let _ = def_dir; // not strictly needed; each section handles its own dir
+
+    // cities
+    if let Some(city_dir) = entries.get_directory("def/city") {
+        for f in &city_dir.files {
+            if !f.ends_with(".sui") && !f.ends_with(".sii") {
+                continue;
+            }
+            if f.contains("_car.")
+                || f.contains("_bus.")
+                || f.contains("_trailer.")
+                || f.contains("_truck.")
+                || f.contains("_police.")
+                || f.contains("_templates.")
+            {
+                continue;
+            }
+            let path = format!("def/city/{}", f);
+            if let Some(file) = entries.get_file(&path) {
+                if let Ok(raw) = file.read() {
+                    if let Some(json) = parse_sii_to_json(&path, &raw) {
+                        if let Some((token, val)) = process_city_json(&json) {
+                            def_data.cities.insert(token, val);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // companies
+    if let Some(company_dir) = entries.get_directory("def/company") {
+        for f in &company_dir.files {
+            if !f.ends_with(".sui") && !f.ends_with(".sii") {
+                continue;
+            }
+            let path = format!("def/company/{}", f);
+            if let Some(file) = entries.get_file(&path) {
+                if let Ok(raw) = file.read() {
+                    if let Some(json) = parse_sii_to_json(&path, &raw) {
+                        if let Some((token, val)) = process_company_json(&json, entries) {
+                            def_data.companies.insert(token, val);
+                        }
+                    }
+                }
+            }
+        }
+        // dealers: subdirectories without a company def get defaults
+        for token in &company_dir.subdirectories {
+            if def_data.companies.contains_key(token) {
+                continue;
+            }
+            let name = if token.starts_with("pt_trk_") {
+                "Peterbilt".to_string()
+            } else if token.starts_with("kw_trk_") {
+                "Kenworth".to_string()
+            } else if token.starts_with("ws_trk_") {
+                "Western Star".to_string()
+            } else {
+                token.clone()
+            };
+            let mut obj = Map::new();
+            obj.insert("name".into(), Value::String(name));
+            obj.insert("cityTokens".into(), Value::Array(vec![]));
+            obj.insert("cargoInTokens".into(), Value::Array(vec![]));
+            obj.insert("cargoOutTokens".into(), Value::Array(vec![]));
+            def_data.companies.insert(token.clone(), Value::Object(obj));
+        }
+    }
+
+    // ferries
+    if let Some(ferry_dir) = entries.get_directory("def/ferry") {
+        for f in &ferry_dir.files {
+            if !f.ends_with(".sui") && !f.ends_with(".sii") {
+                continue;
+            }
+            let path = format!("def/ferry/{}", f);
+            if let Some(file) = entries.get_file(&path) {
+                if let Ok(raw) = file.read() {
+                    if let Some(json) = parse_sii_to_json(&path, &raw) {
+                        if let Some((token, val)) = process_ferry_json(&json, entries) {
+                            def_data.ferries.insert(token, val);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // countries (+ speed limits)
+    if let Some(country_dir) = entries.get_directory("def/country") {
+        for f in &country_dir.files {
+            if !f.ends_with(".sui") && !f.ends_with(".sii") {
+                continue;
+            }
+            let path = format!("def/country/{}", f);
+            let Some(file) = entries.get_file(&path) else {
+                continue;
+            };
+            let Ok(raw) = file.read() else { continue };
+            let Some(json) = parse_sii_to_json(&path, &raw) else {
+                continue;
+            };
+            let Some((token, mut country)) = process_country_json(&json) else {
+                continue;
+            };
+            let base = path.trim_end_matches(".sii").trim_end_matches(".sui");
+            let speed_limits_path = format!("{}/speed_limits.sii", base);
+            let Some(speed_limits_file) = entries.get_file(&speed_limits_path) else {
+                continue;
+            };
+            if let Ok(sl_raw) = speed_limits_file.read() {
+                if let Some(sl_json) = parse_sii_to_json(&speed_limits_path, &sl_raw) {
+                    if let Some(sl) = process_speed_limit_json(&sl_json) {
+                        if let Value::Object(ref mut m) = country {
+                            m.insert("truckSpeedLimits".into(), sl);
+                        }
+                    }
+                }
+            }
+            def_data.countries.insert(token, country);
+        }
+    }
+
+    // def/world: prefab, model, sign, road_look
+    if let Some(world_dir) = entries.get_directory("def/world") {
+        for f in &world_dir.files {
+            if !f.ends_with(".sii") {
+                continue;
+            }
+            let (kind, rest) = match f.find('.') {
+                Some(i) => (&f[..i], &f[i + 1..]),
+                None => continue,
+            };
+            if !matches!(
+                kind,
+                "prefab" | "road_look" | "model" | "sign" | "traffic_lane"
+            ) || rest.is_empty()
+            {
+                continue;
+            }
+            let path = format!("def/world/{}", f);
+            // Mod archives can shadow a whole single-file def (e.g. the
+            // promods `road_look.sii` replaces the game's, losing ATS/base
+            // looks). Merge every archive's version, last one wins per token.
+            for file in entries.get_all_files(&path) {
+                let Ok(raw) = file.read() else { continue };
+                let Some(json) = parse_sii_to_json(&path, &raw) else {
+                    continue;
+                };
+                match kind {
+                    "prefab" => {
+                        for (token, val) in process_prefab_json(&json, entries) {
+                            def_data.prefabs.insert(token, val);
+                        }
+                    }
+                    "model" => {
+                        let (buildings, vegetation) = process_model_json(&json, entries);
+                        for (token, val) in buildings {
+                            def_data.models.insert(token, val);
+                        }
+                        def_data.vegetation.extend(vegetation);
+                    }
+                    "sign" => {
+                        for (token, val) in process_sign_json(&json) {
+                            def_data.signs.insert(token, val);
+                        }
+                    }
+                    "road_look" => {
+                        for (token, val) in process_road_look_json(&json) {
+                            def_data.road_looks.insert(token, val);
+                        }
+                    }
+                    "traffic_lane" => {
+                        for (token, val) in process_raw_unit_json(&json) {
+                            def_data.traffic_lanes.insert(token, val);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    // mileage targets
+    for file in entries.get_all_files("def/sign/mileage_targets.sii") {
+        if let Ok(raw) = file.read() {
+            if let Some(json) = parse_sii_to_json("def/sign/mileage_targets.sii", &raw) {
+                for (token, val) in process_mileage_target_json(&json) {
+                    def_data.mileage_targets.insert(token, val);
+                }
+            }
+        }
+    }
+
+    // viewpoints / landmarks (uid -> l10n token)
+    for path in [
+        "def/photo_album/viewpoints.sui",
+        "def/photo_album/landmarks.sui",
+    ] {
+        for file in entries.get_all_files(path) {
+            if let Ok(raw) = file.read() {
+                if let Some(json) = parse_sii_to_json(path, &raw) {
+                    if let Some(items) = json.get("photoAlbumItem").and_then(|v| v.as_object()) {
+                        for val in items.values() {
+                            let name = as_str(val.get("name"));
+                            let token = name.trim_matches('@').to_string();
+                            if let Some(uids) = val.get("objectsUid").and_then(|v| v.as_array()) {
+                                for uid_val in uids {
+                                    if let Some(s) = uid_val.as_str() {
+                                        if let Ok(uid) = u64::from_str_radix(s, 16) {
+                                            def_data.viewpoints.insert(uid, token.clone());
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // achievements (skipped for 'mod'-only parses, mirroring TS)
+    if application != "mod" {
+        let mut achievement_filenames: Vec<String> = entries
+            .get_directory("def")
+            .map(|d| {
+                d.files
+                    .iter()
+                    .filter(|f| f.starts_with("achievements"))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        if achievement_filenames.is_empty() {
+            achievement_filenames.push("achievements.sii".to_string());
+        }
+        for filename in achievement_filenames {
+            let path = format!("def/{}", filename);
+            if let Some(file) = entries.get_file(&path) {
+                if let Ok(raw) = file.read() {
+                    if let Some(json) = parse_sii_to_json(&path, &raw) {
+                        for (k, v) in process_achievements_json(&json) {
+                            def_data.achievements.insert(k, v);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // routes
+    let def_route_files: Vec<String> = entries
+        .get_directory("def")
+        .map(|d| {
+            d.files
+                .iter()
+                .filter(|f| f.starts_with("route"))
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+    for def_route in &def_route_files {
+        for file in entries.get_all_files(&format!("def/{}", def_route)) {
+            if let Ok(raw) = file.read() {
+                if let Some(json) = parse_sii_to_json(&format!("def/{}", def_route), &raw) {
+                    for (k, v) in process_route_json(&json) {
+                        def_data.routes.insert(k, v);
+                    }
+                }
+            }
+        }
+    }
+
+    def_data
+}
+
+fn process_city_json(obj: &Value) -> Option<(String, Value)> {
+    let city_data = obj.get("cityData")?.as_object()?;
+    let (k, raw) = city_data.iter().next()?;
+    let token = k.trim_start_matches("city.").to_string();
+    let mut out = Map::new();
+    out.insert("name".into(), Value::String(as_str(raw.get("cityName"))));
+    if let Some(nl) = raw.get("cityNameLocalized") {
+        if !nl.is_null() {
+            out.insert("nameLocalized".into(), nl.clone());
+        }
+    }
+    out.insert(
+        "countryToken".into(),
+        // The TS pipeline's `token` schema transform lowercases these (some
+        // defs use capitalized names, e.g. `country: Hungary` for pecs).
+        Value::String(as_str(raw.get("country")).to_lowercase()),
+    );
+    out.insert(
+        "population".into(),
+        Value::Number(Number::from(u32v(raw.get("population")))),
+    );
+    Some((token, Value::Object(out)))
+}
+
+fn process_country_json(obj: &Value) -> Option<(String, Value)> {
+    let country_data = obj.get("countryData")?.as_object()?;
+    let (k, raw) = country_data.iter().next()?;
+    let parts: Vec<&str> = k.split('.').collect();
+    let token = parts
+        .get(2)
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| k.clone());
+    let mut out = Map::new();
+    out.insert("name".into(), Value::String(as_str(raw.get("name"))));
+    if let Some(nl) = raw.get("nameLocalized") {
+        if !nl.is_null() {
+            out.insert("nameLocalized".into(), nl.clone());
+        }
+    }
+    out.insert("id".into(), numval(num(raw.get("countryId"))));
+    let pos = raw
+        .get("pos")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    out.insert("x".into(), numval(num(pos.first())));
+    out.insert("y".into(), numval(num(pos.get(2))));
+    out.insert("code".into(), Value::String(as_str(raw.get("countryCode"))));
+    out.insert("raw".into(), raw.clone());
+    Some((token, Value::Object(out)))
+}
+
+fn process_speed_limit_json(obj: &Value) -> Option<Value> {
+    let csl = obj.get("countrySpeedLimit")?.get(".speed_limit.truck")?;
+    let lane_speed_class = csl
+        .get("laneSpeedClass")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let limit = csl
+        .get("limit")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let urban_limit = csl
+        .get("urbanLimit")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let max_limit = csl.get("maxLimit").and_then(|v| v.as_array()).cloned();
+    let mut out = Map::new();
+    for (i, cls) in lane_speed_class.iter().enumerate() {
+        let name = snake_to_camel(&as_str(Some(cls)));
+        let l = num(limit.get(i));
+        let ml = if let Some(ml) = &max_limit {
+            num(ml.get(i))
+        } else {
+            l
+        };
+        let ul = num(urban_limit.get(i));
+        let mut s = Map::new();
+        s.insert("limit".into(), numval(l));
+        s.insert("maxLimit".into(), numval(ml));
+        s.insert("urbanLimit".into(), numval(ul));
+        out.insert(name, Value::Object(s));
+    }
+    Some(Value::Object(out))
+}
+
+fn process_company_json(obj: &Value, entries: &CombinedEntries) -> Option<(String, Value)> {
+    let company_permanent = obj.get("companyPermanent")?.as_object()?;
+    let (k, raw_company) = company_permanent.iter().next()?;
+    let parts: Vec<&str> = k.split('.').collect();
+    let company_token = parts
+        .get(2)
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| k.clone());
+
+    let mut city_tokens = Vec::new();
+    if let Some(editor_dir) =
+        entries.get_directory(&format!("def/company/{}/editor", company_token))
+    {
+        for f in &editor_dir.files {
+            if f.ends_with(".zip") {
+                continue;
+            }
+            let path = format!("def/company/{}/editor/{}", company_token, f);
+            if let Some(file) = entries.get_file(&path) {
+                if let Ok(raw) = file.read() {
+                    if let Some(json) = parse_sii_to_json(&path, &raw) {
+                        if let Some(cd) = json.get("companyDef").and_then(|v| v.as_object()) {
+                            for entry in cd.values() {
+                                if let Some(city) = entry.get("city").and_then(|v| v.as_str()) {
+                                    city_tokens.push(city.to_lowercase());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut cargo_in_tokens = Vec::new();
+    let mut cargo_out_tokens = Vec::new();
+    for (direction, out) in [("in", &mut cargo_in_tokens), ("out", &mut cargo_out_tokens)] {
+        if let Some(dir) =
+            entries.get_directory(&format!("def/company/{}/{}", company_token, direction))
+        {
+            for f in &dir.files {
+                let path = format!("def/company/{}/{}/{}", company_token, direction, f);
+                if let Some(file) = entries.get_file(&path) {
+                    if let Ok(raw) = file.read() {
+                        if let Some(json) = parse_sii_to_json(&path, &raw) {
+                            for key in ["cargoDef", "cargoData"] {
+                                if let Some(ck) = json.get(key).and_then(|v| v.as_object()) {
+                                    for entry in ck.values() {
+                                        if let Some(c) = entry.get("cargo").and_then(|v| v.as_str())
+                                        {
+                                            out.push(c.to_string());
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    city_tokens.sort();
+    city_tokens.dedup();
+    cargo_in_tokens.sort();
+    cargo_in_tokens.dedup();
+    cargo_out_tokens.sort();
+    cargo_out_tokens.dedup();
+
+    let mut out = Map::new();
+    out.insert(
+        "name".into(),
+        Value::String(as_str(raw_company.get("name"))),
+    );
+    out.insert("cityTokens".into(), str_obj(&city_tokens));
+    out.insert("cargoInTokens".into(), str_obj(&cargo_in_tokens));
+    out.insert("cargoOutTokens".into(), str_obj(&cargo_out_tokens));
+    Some((company_token, Value::Object(out)))
+}
+
+fn process_ferry_json(obj: &Value, entries: &CombinedEntries) -> Option<(String, Value)> {
+    let ferry_data = obj.get("ferryData")?.as_object()?;
+    let (k, raw_ferry) = ferry_data.iter().next()?;
+    let parts: Vec<&str> = k.split('.').collect();
+    let token = parts
+        .get(1)
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| k.clone());
+
+    let conn_dir = entries.get_directory("def/ferry/connection")?;
+    let mut connections: Vec<Value> = Vec::new();
+    for f in &conn_dir.files {
+        let path = format!("def/ferry/connection/{}", f);
+        let Some(file) = entries.get_file(&path) else {
+            continue;
+        };
+        let Ok(raw) = file.read() else { continue };
+        let Some(json) = parse_sii_to_json(&path, &raw) else {
+            continue;
+        };
+        let Some(fc) = json.get("ferryConnection").and_then(|v| v.as_object()) else {
+            continue;
+        };
+        let Some((key, connection)) = fc.iter().next() else {
+            continue;
+        };
+        let parts: Vec<&str> = key.split('.').collect();
+        let (Some(start), Some(end)) = (parts.get(1), parts.get(2)) else {
+            continue;
+        };
+        if *start != token {
+            continue;
+        }
+        let positions = connection
+            .get("connectionPositions")
+            .and_then(|v| v.as_array());
+        let directions = connection
+            .get("connectionDirections")
+            .and_then(|v| v.as_array());
+        let (positions, directions) = match (positions, directions) {
+            (Some(p), Some(d)) => (p.as_slice(), d.as_slice()),
+            (None, None) => (&[][..], &[][..]),
+            _ => {
+                eprintln!("warn: position/directions mismatch for {} skipping", f);
+                continue;
+            }
+        };
+        if positions.len() != directions.len() {
+            eprintln!("warn: position/directions mismatch for {} skipping", f);
+            continue;
+        }
+        let mut intermediate_points = Vec::new();
+        for i in 0..positions.len() {
+            let (Some(p), Some(d)) = (positions[i].as_array(), directions[i].as_array()) else {
+                continue;
+            };
+            let mut ip = Map::new();
+            ip.insert("x".into(), numval(num(p.first()) / 256.0));
+            ip.insert("y".into(), numval(num(p.get(2)) / 256.0));
+            ip.insert(
+                "rotation".into(),
+                numval(num(d.get(2)).atan2(num(d.first()))),
+            );
+            intermediate_points.push(Value::Object(ip));
+        }
+        let mut c = Map::new();
+        c.insert("token".into(), Value::String(end.to_string()));
+        c.insert("price".into(), numval(num(connection.get("price"))));
+        c.insert("time".into(), numval(num(connection.get("time"))));
+        c.insert("distance".into(), numval(num(connection.get("distance"))));
+        c.insert(
+            "intermediatePoints".into(),
+            Value::Array(intermediate_points),
+        );
+        connections.push(Value::Object(c));
+    }
+    connections.sort_by(|a, b| {
+        let ka = a.get("token").and_then(|v| v.as_str()).unwrap_or("");
+        let kb = b.get("token").and_then(|v| v.as_str()).unwrap_or("");
+        ka.cmp(kb)
+    });
+
+    let mut out = Map::new();
+    out.insert(
+        "name".into(),
+        Value::String(as_str(raw_ferry.get("ferryName"))),
+    );
+    if let Some(nl) = raw_ferry.get("ferryNameLocalized") {
+        if !nl.is_null() {
+            out.insert("nameLocalized".into(), nl.clone());
+        }
+    }
+    out.insert("connections".into(), Value::Array(connections));
+    Some((token, Value::Object(out)))
+}
+
+fn process_prefab_json(
+    obj: &Value,
+    entries: &CombinedEntries,
+) -> HashMap<String, PrefabDescriptionPlus> {
+    let mut out = HashMap::default();
+    let Some(pm) = obj.get("prefabModel").and_then(|v| v.as_object()) else {
+        return out;
+    };
+    for (k, o) in pm {
+        let token = k
+            .trim_start_matches('.')
+            .trim_start_matches("prefab.")
+            .to_string();
+        let Some(pd) = o.get("prefabDesc").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let path = pd.trim_start_matches('/').to_string();
+        let Some(file) = entries.get_file(&path) else {
+            eprintln!("warn: could not find prefab file for {}", token);
+            continue;
+        };
+        let Ok(raw) = file.read() else { continue };
+        match parse_prefab_ppd(&raw) {
+            Ok(prefab) => {
+                out.insert(token, PrefabDescriptionPlus { path, prefab });
+            }
+            Err(e) => {
+                eprintln!("warn: could not parse ppd file for {}: {}", path, e);
+            }
+        }
+    }
+    out
+}
+
+fn process_model_json(
+    obj: &Value,
+    entries: &CombinedEntries,
+) -> (HashMap<String, ModelDescriptionPlus>, HashSet<String>) {
+    let mut buildings = HashMap::default();
+    let mut vegetation = HashSet::default();
+    let Some(md) = obj.get("modelDef").and_then(|v| v.as_object()) else {
+        return (buildings, vegetation);
+    };
+    for (k, o) in md {
+        let token = k
+            .trim_start_matches('.')
+            .trim_start_matches("model.")
+            .to_string();
+        if o.get("vegetationModel").is_some() {
+            vegetation.insert(token.clone());
+        }
+        let Some(pd) = o.get("modelDesc").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let path = pd.trim_start_matches('/').to_string();
+        if !path.ends_with(".pmd") {
+            continue;
+        }
+        let is_building = (path.starts_with("model/building/")
+            || path.starts_with("model2/building/"))
+            || ((path.starts_with("model/panorama/") || path.starts_with("model2/panorama/"))
+                && path.contains("building"));
+        if !is_building {
+            continue;
+        }
+        let pmg_path = format!("{}.pmg", path.trim_end_matches(".pmd"));
+        let Some(file) = entries.get_file(&pmg_path) else {
+            eprintln!("warn: could not find pmg file {} for {}", pmg_path, k);
+            continue;
+        };
+        let Ok(raw) = file.read() else { continue };
+        match parse_model_pmg(&raw) {
+            Ok(model) => {
+                buildings.insert(token, ModelDescriptionPlus { path, model });
+            }
+            Err(e) => {
+                eprintln!("warn: could not parse pmg file for {}: {}", pmg_path, e);
+            }
+        }
+    }
+    (buildings, vegetation)
+}
+
+fn process_sign_json(obj: &Value) -> HashMap<String, Value> {
+    let mut out = HashMap::default();
+    let Some(sm) = obj.get("signModel").and_then(|v| v.as_object()) else {
+        return out;
+    };
+    for (k, o) in sm {
+        let token = k
+            .trim_start_matches('.')
+            .trim_start_matches("sign.")
+            .to_string();
+        let model_desc = as_str(o.get("modelDesc"));
+        let name = model_desc
+            .rsplit('/')
+            .next()
+            .unwrap_or("")
+            .trim_end_matches(".pmd")
+            .replace('_', " ");
+        let mut v = Map::new();
+        v.insert("name".into(), Value::String(name));
+        v.insert("modelDesc".into(), Value::String(model_desc));
+        v.insert("category".into(), Value::String(as_str(o.get("category"))));
+        v.insert(
+            "editable".into(),
+            Value::Bool(as_str(o.get("editable")) == "true"),
+        );
+        out.insert(token, Value::Object(v));
+    }
+    out
+}
+
+/// Every unit of every class in a sii file, keyed by unit name without the
+/// leading dot, value untouched.
+fn process_raw_unit_json(obj: &Value) -> HashMap<String, Value> {
+    let mut out = HashMap::default();
+    let Some(classes) = obj.as_object() else {
+        return out;
+    };
+    for (class, units) in classes {
+        let Some(units) = units.as_object() else {
+            continue;
+        };
+        for (k, o) in units {
+            let token = k.trim_start_matches('.').to_string();
+            let mut v = Map::new();
+            v.insert("class".into(), Value::String(class.clone()));
+            v.insert("raw".into(), o.clone());
+            out.insert(token, Value::Object(v));
+        }
+    }
+    out
+}
+
+fn process_road_look_json(obj: &Value) -> HashMap<String, Value> {
+    let mut out = HashMap::default();
+    let Some(rl) = obj.get("roadLook").and_then(|v| v.as_object()) else {
+        return out;
+    };
+    for (k, o) in rl {
+        let token = k
+            .trim_start_matches('.')
+            .trim_start_matches("road.")
+            .to_string();
+        let lanes_left = str_array(o.get("lanesLeft"));
+        let lanes_right = str_array(o.get("lanesRight"));
+        let lane_offsets_left = lane_offset_firsts(o.get("laneOffsetsLeft"));
+        let lane_offsets_right = lane_offset_firsts(o.get("laneOffsetsRight"));
+        let offset = num(o.get("roadOffset"));
+        let mut lane_offset: Option<f64> = None;
+        if offset == 0.0 && lanes_left.len() > 1 && lanes_right.len() > 1 {
+            let maxv = lane_offsets_left
+                .iter()
+                .chain(lane_offsets_right.iter())
+                .fold(0.0_f64, |a, b| a.max(*b));
+            lane_offset = Some(maxv);
+        }
+        let mut v = Map::new();
+        v.insert("name".into(), Value::String(as_str(o.get("name"))));
+        v.insert("lanesLeft".into(), str_obj(&lanes_left));
+        v.insert("lanesRight".into(), str_obj(&lanes_right));
+        if offset.is_finite() {
+            v.insert("offset".into(), numval(offset));
+        }
+        if let Some(lo) = lane_offset {
+            v.insert("laneOffset".into(), numval(lo));
+        }
+        v.insert(
+            "shoulderSpaceLeft".into(),
+            numval(num(o.get("shoulderSpaceLeft"))),
+        );
+        v.insert(
+            "shoulderSpaceRight".into(),
+            numval(num(o.get("shoulderSpaceRight"))),
+        );
+        // `laneOffset` above is a lossy summary; the per-lane offsets are only in the raw unit.
+        v.insert("raw".into(), o.clone());
+        out.insert(token, Value::Object(v));
+    }
+    out
+}
+
+fn process_achievements_json(obj: &Value) -> HashMap<String, Value> {
+    let mut achievements: HashMap<String, Value> = HashMap::default();
+
+    if let Some(section) = obj
+        .get("achievementVisitCityData")
+        .and_then(|v| v.as_object())
+    {
+        for a in section.values() {
+            let mut v = Map::new();
+            v.insert("type".into(), Value::String("visitCityData".into()));
+            v.insert(
+                "cities".into(),
+                Value::Array(
+                    str_array(a.get("cities"))
+                        .into_iter()
+                        .map(Value::String)
+                        .collect(),
+                ),
+            );
+            achievements.insert(as_str(a.get("achievementName")), Value::Object(v));
+        }
+    }
+
+    if let Some(section) = obj
+        .get("achievementDeliveryLogData")
+        .and_then(|v| v.as_object())
+    {
+        for a in section.values() {
+            let cargos = str_array(a.get("cargos"));
+            let mut locations: Vec<Value> = Vec::new();
+            for city in str_array(a.get("sourceCities")) {
+                locations.push(json_obj(&[("type", "city"), ("city", &city)]));
+            }
+            for city in str_array(a.get("targetCities")) {
+                locations.push(json_obj(&[("type", "city"), ("city", &city)]));
+            }
+            for company_and_city in str_array(a.get("sourceCompanies")) {
+                let parts: Vec<&str> = company_and_city.split('.').collect();
+                let mut loc = Map::new();
+                loc.insert("type".into(), Value::String("company".into()));
+                loc.insert(
+                    "company".into(),
+                    Value::String(parts.first().unwrap_or(&"").to_string()),
+                );
+                loc.insert(
+                    "city".into(),
+                    Value::String(parts.get(1).copied().unwrap_or("").to_string()),
+                );
+                locations.push(Value::Object(loc));
+            }
+            let mut v = Map::new();
+            v.insert("type".into(), Value::String("deliveryLogData".into()));
+            v.insert("locations".into(), Value::Array(locations));
+            v.insert("cargos".into(), str_obj(&cargos));
+            achievements.insert(as_str(a.get("achievementName")), Value::Object(v));
+        }
+    }
+
+    if let (Some(dc), Some(dl)) = (
+        obj.get("achievementDeliveryCompany")
+            .and_then(|v| v.as_object()),
+        obj.get("achievementDelivery").and_then(|v| v.as_object()),
+    ) {
+        let delivery_company_keys: Vec<String> = dc.keys().cloned().collect();
+        for a in dl.values() {
+            let condition = as_str(a.get("condition"));
+            let condition = condition
+                .split('.')
+                .nth(1)
+                .unwrap_or(&condition)
+                .to_string();
+            let keys: Vec<&String> = delivery_company_keys
+                .iter()
+                .filter(|c| c.starts_with(&format!(".{}", condition)))
+                .collect();
+            if keys.is_empty() {
+                continue;
+            }
+            let mut companies: Vec<Value> = Vec::new();
+            for k in keys {
+                let Some(d) = dc.get(k) else { continue };
+                let city_name = d.get("cityName").and_then(|v| v.as_str());
+                let country_name = d.get("countryName").and_then(|v| v.as_str());
+                if city_name.is_none() && country_name.is_none() {
+                    // "any matching company" condition, like ks_salt.
+                    // currently unsupported.
+                    continue;
+                }
+                let mut c = Map::new();
+                c.insert(
+                    "company".into(),
+                    Value::String(as_str(d.get("companyName"))),
+                );
+                c.insert(
+                    "locationType".into(),
+                    Value::String(
+                        if city_name.is_some() {
+                            "city"
+                        } else {
+                            "country"
+                        }
+                        .into(),
+                    ),
+                );
+                c.insert(
+                    "locationToken".into(),
+                    Value::String(city_name.or(country_name).unwrap_or("").to_string()),
+                );
+                let company = Value::Object(c);
+                if !companies.contains(&company) {
+                    companies.push(company);
+                }
+            }
+            if companies.is_empty() {
+                continue;
+            }
+            let mut delivery = Map::new();
+            delivery.insert("type".into(), Value::String("company".into()));
+            delivery.insert("companies".into(), Value::Array(companies));
+            let mut v = Map::new();
+            v.insert("type".into(), Value::String("delivery".into()));
+            v.insert("delivery".into(), Value::Object(delivery));
+            achievements.insert(as_str(a.get("achievementName")), Value::Object(v));
+        }
+    }
+
+    if let Some(section) = obj
+        .get("achievementEachCompanyData")
+        .and_then(|v| v.as_object())
+    {
+        for a in section.values() {
+            let sources = str_array(a.get("sources"));
+            let targets = str_array(a.get("targets"));
+            let list = if !sources.is_empty() {
+                &sources
+            } else {
+                &targets
+            };
+            let companies: Vec<Value> = list
+                .iter()
+                .map(|s| {
+                    let parts: Vec<&str> = s.split('.').collect();
+                    let mut c = Map::new();
+                    c.insert(
+                        "company".into(),
+                        Value::String(parts.first().unwrap_or(&"").to_string()),
+                    );
+                    c.insert(
+                        "city".into(),
+                        Value::String(parts.get(1).copied().unwrap_or("").to_string()),
+                    );
+                    Value::Object(c)
+                })
+                .collect();
+            let mut v = Map::new();
+            v.insert("type".into(), Value::String("eachCompanyData".into()));
+            v.insert(
+                "role".into(),
+                Value::String(
+                    if !targets.is_empty() {
+                        "target"
+                    } else {
+                        "source"
+                    }
+                    .into(),
+                ),
+            );
+            v.insert("companies".into(), Value::Array(companies));
+            achievements.insert(as_str(a.get("achievementName")), Value::Object(v));
+        }
+    }
+
+    if let Some(section) = obj
+        .get("achievementTriggerData")
+        .and_then(|v| v.as_object())
+    {
+        for a in section.values() {
+            let mut v = Map::new();
+            v.insert("type".into(), Value::String("triggerData".into()));
+            v.insert("param".into(), Value::String(as_str(a.get("triggerParam"))));
+            v.insert("count".into(), numval(num(a.get("target"))));
+            achievements.insert(as_str(a.get("achievementName")), Value::Object(v));
+        }
+    }
+
+    if let Some(section) = obj
+        .get("achievementDeliverCargoData")
+        .and_then(|v| v.as_object())
+    {
+        for a in section.values() {
+            let companies: Vec<Value> = str_array(a.get("targets"))
+                .iter()
+                .map(|s| {
+                    let parts: Vec<&str> = s.split('.').collect();
+                    let mut c = Map::new();
+                    c.insert(
+                        "company".into(),
+                        Value::String(parts.first().unwrap_or(&"").to_string()),
+                    );
+                    c.insert(
+                        "city".into(),
+                        Value::String(parts.get(1).copied().unwrap_or("").to_string()),
+                    );
+                    Value::Object(c)
+                })
+                .collect();
+            let mut v = Map::new();
+            v.insert("type".into(), Value::String("deliverCargoData".into()));
+            v.insert("role".into(), Value::String("target".into()));
+            v.insert("companies".into(), Value::Array(companies));
+            achievements.insert(as_str(a.get("achievementName")), Value::Object(v));
+        }
+    }
+
+    if let Some(section) = obj
+        .get("achievementEachDeliveryPoint")
+        .and_then(|v| v.as_object())
+    {
+        for a in section.values() {
+            let mut v = Map::new();
+            v.insert("type".into(), Value::String("eachDeliveryPoint".into()));
+            v.insert("sources".into(), str_obj(&str_array(a.get("sources"))));
+            v.insert("targets".into(), str_obj(&str_array(a.get("targets"))));
+            achievements.insert(as_str(a.get("achievementName")), Value::Object(v));
+        }
+    }
+
+    if let Some(section) = obj
+        .get("achievementOversizeRoutesData")
+        .and_then(|v| v.as_object())
+    {
+        for a in section.values() {
+            let mut v = Map::new();
+            v.insert("type".into(), Value::String("oversizeRoutesData".into()));
+            achievements.insert(as_str(a.get("achievementName")), Value::Object(v));
+        }
+    }
+
+    if let Some(section) = obj.get("achievementFerryData").and_then(|v| v.as_object()) {
+        for a in section.values() {
+            let mut v = Map::new();
+            v.insert("type".into(), Value::String("ferryData".into()));
+            v.insert(
+                "endpointA".into(),
+                Value::String(as_str(Some(a.get("endpointA").unwrap_or(&Value::Null)))),
+            );
+            v.insert(
+                "endpointB".into(),
+                Value::String(as_str(Some(a.get("endpointB").unwrap_or(&Value::Null)))),
+            );
+            v.insert(
+                "ferryType".into(),
+                Value::String(as_str(Some(a.get("ferryType").unwrap_or(&Value::Null)))),
+            );
+            achievements.insert(as_str(a.get("achievementName")), Value::Object(v));
+        }
+    }
+
+    if let (Some(dpc), Some(dl)) = (
+        obj.get("achievementDeliveryPointCity")
+            .and_then(|v| v.as_object()),
+        obj.get("achievementDelivery").and_then(|v| v.as_object()),
+    ) {
+        let delivery_city_keys: Vec<String> = dpc.keys().cloned().collect();
+        for a in dl.values() {
+            let condition = as_str(a.get("condition"));
+            let condition = condition
+                .split('.')
+                .nth(1)
+                .unwrap_or(&condition)
+                .to_string();
+            let keys: Vec<&String> = delivery_city_keys
+                .iter()
+                .filter(|c| c.starts_with(&format!(".{}", condition)))
+                .collect();
+            if keys.is_empty() {
+                continue;
+            }
+            let cities: Vec<Value> = keys
+                .iter()
+                .filter_map(|k| dpc.get(*k))
+                .map(|d| {
+                    let mut c = Map::new();
+                    c.insert("cityToken".into(), Value::String(as_str(d.get("cityName"))));
+                    Value::Object(c)
+                })
+                .collect();
+            if achievements.contains_key(&as_str(a.get("achievementName"))) {
+                continue;
+            }
+            let mut delivery = Map::new();
+            delivery.insert("type".into(), Value::String("city".into()));
+            delivery.insert("cities".into(), Value::Array(cities));
+            let mut v = Map::new();
+            v.insert("type".into(), Value::String("delivery".into()));
+            v.insert("delivery".into(), Value::Object(delivery));
+            achievements.insert(as_str(a.get("achievementName")), Value::Object(v));
+        }
+    }
+
+    if let Some(section) = obj
+        .get("achievementCompareData")
+        .and_then(|v| v.as_object())
+    {
+        for a in section.values() {
+            let mut v = Map::new();
+            v.insert("type".into(), Value::String("compareData".into()));
+            v.insert(
+                "achievementName".into(),
+                Value::String(as_str(a.get("achievementName"))),
+            );
+            achievements.insert(as_str(a.get("achievementName")), Value::Object(v));
+        }
+    }
+
+    if let Some(section) = obj
+        .get("achievementVisitPrefabData")
+        .and_then(|v| v.as_object())
+    {
+        for a in section.values() {
+            let mut v = Map::new();
+            v.insert("type".into(), Value::String("visitPrefabData".into()));
+            v.insert("prefab".into(), Value::String(as_str(a.get("prefab"))));
+            achievements.insert(as_str(a.get("achievementName")), Value::Object(v));
+        }
+    }
+
+    achievements
+}
+
+fn process_route_json(obj: &Value) -> HashMap<String, Value> {
+    let mut routes = HashMap::default();
+    if let Some(rd) = obj.get("routeData").and_then(|v| v.as_object()) {
+        for (key, route) in rd {
+            let route_key = key.split('.').nth(1).unwrap_or(key.as_str());
+            routes.insert(route_key.to_string(), route.clone());
+        }
+    }
+    routes
+}
+
+fn process_mileage_target_json(obj: &Value) -> HashMap<String, Value> {
+    let mut out = HashMap::default();
+    let Some(mt) = obj.get("mileageTarget").and_then(|v| v.as_object()) else {
+        return out;
+    };
+    for (key, raw) in mt {
+        let Some(token) = key.split('.').nth(1) else {
+            continue;
+        };
+        let names = raw.get("names").and_then(|v| v.as_array());
+        let mut v = Map::new();
+        v.insert("token".into(), Value::String(token.to_string()));
+        v.insert(
+            "editorName".into(),
+            Value::String(as_str(raw.get("editorName"))),
+        );
+        v.insert(
+            "defaultName".into(),
+            Value::String(as_str(raw.get("defaultName"))),
+        );
+        v.insert(
+            "nameVariants".into(),
+            match names {
+                Some(arr) => Value::Array(arr.clone()),
+                None => Value::Array(vec![]),
+            },
+        );
+        v.insert(
+            "distanceOffset".into(),
+            numval(num(raw.get("distanceOffset"))),
+        );
+
+        let position = raw.get("position").and_then(|p| p.as_array());
+        let has_position = position
+            .map(|p| p.iter().all(|e| !e.is_null()))
+            .unwrap_or(false);
+        if has_position {
+            let p = position.unwrap();
+            let x = (num(p.first()) * 100.0).round() / 100.0;
+            let y = (num(p.get(2)) * 100.0).round() / 100.0;
+            v.insert("x".into(), numval(x));
+            v.insert("y".into(), numval(y));
+        } else if let Some(node_uid) = raw.get("nodeUid") {
+            if !node_uid.is_null() {
+                v.insert("nodeUid".into(), node_uid.clone());
+            } else {
+                continue;
+            }
+        } else {
+            continue;
+        }
+        let search_radius = num(raw.get("searchRadius"));
+        if search_radius >= 0.0 {
+            v.insert("searchRadius".into(), numval(search_radius));
+        }
+        out.insert(token.to_string(), Value::Object(v));
+    }
+    out
+}
+
+fn json_obj(kv: &[(&str, &str)]) -> Value {
+    let mut m = Map::new();
+    for (k, v) in kv {
+        m.insert((*k).into(), Value::String((*v).to_string()));
+    }
+    Value::Object(m)
+}

@@ -1,0 +1,64 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - { os: ubuntu-24.04, target: x86_64-unknown-linux-gnu }
+          - { os: windows-2025, target: x86_64-pc-windows-msvc }
+          - { os: macos-15, target: aarch64-apple-darwin }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    env:
+      NAME: scs-parser-${{ github.ref_name }}-${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Check that the tag matches the crate version
+        run: test "$GITHUB_REF_NAME" = "v$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml)"
+      - run: rustup toolchain install 1.94.1 --profile minimal && rustup default 1.94.1
+      - run: cargo test --locked --release
+      - run: cargo build --locked --release
+      - name: Package
+        run: |
+          mkdir "$NAME"
+          cp README.md LICENSE THIRD-PARTY-NOTICES.md "$NAME"
+          PYTHONUTF8=1 python3 scripts/crate-licenses.py > "$NAME/CRATE-LICENSES.md"
+          if [ "$RUNNER_OS" = Windows ]; then
+            cp target/release/{scs-parser,inspect_archive}.exe "$NAME"
+            7z a "$NAME.zip" "$NAME"
+          else
+            cp target/release/{scs-parser,inspect_archive} "$NAME"
+            tar -czf "$NAME.tar.gz" "$NAME"
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ env.NAME }}
+          path: scs-parser-*.*
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - run: gh run download "$GITHUB_RUN_ID" --dir dist
+      - run: |
+          mkdir out && find dist -type f -exec mv {} out/ \;
+          cd out && sha256sum * > SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes ./*

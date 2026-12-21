@@ -1,0 +1,737 @@
+use crate::ffi::{city64, deflate_decompress, gdeflate_decompress};
+use byteorder::{LittleEndian, ReadBytesExt};
+// Deterministic hasher: std HashMap seeds randomly per process, which made
+// iteration order - and therefore duplicate-token winner selection - vary
+// between identical runs.
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+pub trait FileEntry: Send + Sync {
+    fn read(&self) -> Result<Vec<u8>, String>;
+}
+
+#[derive(Clone, Debug)]
+pub struct DirectoryEntry {
+    pub hash: u64,
+    pub files: Vec<String>,
+    pub subdirectories: Vec<String>,
+}
+
+#[derive(Clone)]
+pub struct CombinedEntries {
+    pub archives: Vec<Arc<Entries>>,
+}
+
+impl CombinedEntries {
+    pub fn new(archives: Vec<Arc<Entries>>) -> Self {
+        Self { archives }
+    }
+
+    pub fn get_file(&self, path: &str) -> Option<Arc<dyn FileEntry>> {
+        for arch in self.archives.iter().rev() {
+            if let Some(f) = arch.get_file(path) {
+                return Some(f);
+            }
+        }
+        None
+    }
+
+    pub fn get_all_files(&self, path: &str) -> Vec<Arc<dyn FileEntry>> {
+        let mut res = Vec::new();
+        for arch in &self.archives {
+            if let Some(f) = arch.get_file(path) {
+                res.push(f);
+            }
+        }
+        res
+    }
+
+    pub fn get_directory(&self, path: &str) -> Option<DirectoryEntry> {
+        let mut files_set: HashSet<String> = HashSet::default();
+        let mut subdirs_set: HashSet<String> = HashSet::default();
+        let mut found = false;
+        let mut hash = 0;
+
+        for arch in &self.archives {
+            if let Some(dir) = arch.get_directory(path) {
+                found = true;
+                hash = dir.hash;
+                for f in &dir.files {
+                    files_set.insert(f.clone());
+                }
+                for s in &dir.subdirectories {
+                    subdirs_set.insert(s.clone());
+                }
+            }
+        }
+
+        if found {
+            Some(DirectoryEntry {
+                hash,
+                files: files_set.into_iter().collect(),
+                subdirectories: subdirs_set.into_iter().collect(),
+            })
+        } else {
+            None
+        }
+    }
+}
+
+pub struct Entries {
+    pub salt: u16,
+    pub directories: HashMap<u64, DirectoryEntry>,
+    pub files: HashMap<u64, Arc<dyn FileEntry>>,
+}
+
+impl Entries {
+    pub fn new(salt: u16) -> Self {
+        Self {
+            salt,
+            directories: HashMap::default(),
+            files: HashMap::default(),
+        }
+    }
+
+    pub fn get_directory(&self, path: &str) -> Option<&DirectoryEntry> {
+        let hash = city64(path, self.salt);
+        self.directories.get(&hash)
+    }
+
+    pub fn get_file(&self, path: &str) -> Option<Arc<dyn FileEntry>> {
+        let hash = city64(path, self.salt);
+        self.files.get(&hash).cloned()
+    }
+}
+
+pub fn open_archive(path: &Path) -> Result<Entries, String> {
+    let mut file = File::open(path).map_err(|e| e.to_string())?;
+    let mut magic = [0u8; 4];
+    if file.read_exact(&mut magic).is_ok() && &magic == b"SCS#" {
+        let version = file.read_u16::<LittleEndian>().map_err(|e| e.to_string())?;
+        file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
+        if version == 1 {
+            return parse_scs_v1(file, path);
+        } else if version == 2 {
+            return parse_scs_v2(file, path);
+        }
+    }
+    file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
+    parse_zip(file, path)
+}
+
+// --- HashFS V2 ---
+
+#[derive(Debug)]
+struct EntryV2Metadata {
+    offset: u64,
+    compressed_size: u32,
+    uncompressed_size: u32,
+    compression: u8,
+}
+
+#[derive(Debug, Clone)]
+struct ImageMeta {
+    width: u32,
+    height: u32,
+    mipmap_count: u32,
+    format: u32,
+    is_cube: bool,
+}
+
+struct ScsV2FileEntry {
+    file: Arc<Mutex<File>>,
+    metadata: EntryV2Metadata,
+    image_meta: Option<ImageMeta>,
+}
+
+impl FileEntry for ScsV2FileEntry {
+    fn read(&self) -> Result<Vec<u8>, String> {
+        let mut file = self.file.lock().unwrap();
+        file.seek(SeekFrom::Start(self.metadata.offset))
+            .map_err(|e| e.to_string())?;
+        let mut raw = vec![0u8; self.metadata.compressed_size as usize];
+        file.read_exact(&mut raw).map_err(|e| e.to_string())?;
+
+        let decompressed = match self.metadata.compression {
+            0 => raw,
+            1 => {
+                let mut decoder = flate2::read::ZlibDecoder::new(&raw[..]);
+                let mut out = Vec::with_capacity(self.metadata.uncompressed_size as usize);
+                decoder.read_to_end(&mut out).map_err(|e| e.to_string())?;
+                out
+            }
+            2 => {
+                let mut decoder = flate2::read::DeflateDecoder::new(&raw[..]);
+                let mut out = Vec::with_capacity(self.metadata.uncompressed_size as usize);
+                decoder.read_to_end(&mut out).map_err(|e| e.to_string())?;
+                out
+            }
+            3 => {
+                if raw.len() < 12 {
+                    return Err("GDeflate data too small".to_string());
+                }
+                let num_tiles = u16::from_le_bytes([raw[2], raw[3]]) as usize;
+                let tile_offsets_bytes = (num_tiles - 1) * 4;
+                let tile_offsets_start = 12;
+                let tile_offsets_end = tile_offsets_start + tile_offsets_bytes;
+                if raw.len() < tile_offsets_end {
+                    return Err("Invalid GDeflate tile offsets".to_string());
+                }
+
+                let mut tile_offsets = Vec::with_capacity(num_tiles - 1);
+                for i in 0..(num_tiles - 1) {
+                    let idx = tile_offsets_start + i * 4;
+                    tile_offsets.push(u32::from_le_bytes([
+                        raw[idx],
+                        raw[idx + 1],
+                        raw[idx + 2],
+                        raw[idx + 3],
+                    ]) as usize);
+                }
+
+                let tiles_data = &raw[tile_offsets_end..];
+                let k_default_tile_size = 64 * 1024;
+                let mut output_buffer = vec![0u8; self.metadata.uncompressed_size as usize];
+
+                for tile_index in 0..num_tiles {
+                    let tile_start = if tile_index == 0 {
+                        0
+                    } else {
+                        tile_offsets[tile_index - 1]
+                    };
+                    let tile_data = &tiles_data[tile_start..];
+                    let mut output_tile_buffer = vec![0u8; k_default_tile_size];
+                    gdeflate_decompress(tile_data, &mut output_tile_buffer)?;
+
+                    let output_offset = tile_index * k_default_tile_size;
+                    let to_copy = std::cmp::min(
+                        k_default_tile_size,
+                        self.metadata.uncompressed_size as usize - output_offset,
+                    );
+                    output_buffer[output_offset..output_offset + to_copy]
+                        .copy_from_slice(&output_tile_buffer[..to_copy]);
+                }
+                output_buffer
+            }
+            c => return Err(format!("unsupported compression type {}", c)),
+        };
+
+        if let Some(ref img_meta) = self.image_meta {
+            // Build DDS header for TOBJ file
+            let mut dds_file = Vec::with_capacity(148 + decompressed.len());
+            dds_file.extend_from_slice(b"DDS ");
+
+            // DdsHeader (124 bytes)
+            let mut dds_header = [0u8; 124];
+            dds_header[0..4].copy_from_slice(&124u32.to_le_bytes()); // size
+            dds_header[8..12].copy_from_slice(&img_meta.height.to_le_bytes());
+            dds_header[12..16].copy_from_slice(&img_meta.width.to_le_bytes());
+            dds_header[16..20].copy_from_slice(&(decompressed.len() as u32).to_le_bytes());
+            dds_header[24..28].copy_from_slice(&img_meta.mipmap_count.to_le_bytes());
+
+            // PixelFormat
+            dds_header[72..76].copy_from_slice(&32u32.to_le_bytes());
+            dds_header[76..80].copy_from_slice(&0x4u32.to_le_bytes()); // DDPF_FOURCC
+            dds_header[80..84].copy_from_slice(b"DX10");
+
+            dds_file.extend_from_slice(&dds_header);
+
+            // DdsHeaderDX10 (20 bytes)
+            let mut dx10_header = [0u8; 20];
+            dx10_header[0..4].copy_from_slice(&img_meta.format.to_le_bytes());
+            dx10_header[4..8].copy_from_slice(&3u32.to_le_bytes()); // Texture2D
+            if img_meta.is_cube {
+                dx10_header[8..12].copy_from_slice(&0x4u32.to_le_bytes());
+            }
+            dx10_header[12..16].copy_from_slice(&1u32.to_le_bytes());
+
+            dds_file.extend_from_slice(&dx10_header);
+            dds_file.extend_from_slice(&decompressed);
+
+            Ok(dds_file)
+        } else {
+            Ok(decompressed)
+        }
+    }
+}
+
+fn parse_scs_v2(mut file: File, _path: &Path) -> Result<Entries, String> {
+    file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
+
+    let mut header_buf = [0u8; 56];
+    file.read_exact(&mut header_buf)
+        .map_err(|e| e.to_string())?;
+
+    let magic = &header_buf[0..4];
+    let version = u16::from_le_bytes([header_buf[4], header_buf[5]]);
+    let salt = u16::from_le_bytes([header_buf[6], header_buf[7]]);
+    let hash_method = &header_buf[8..12];
+
+    if magic != b"SCS#" || hash_method != b"CITY" || version != 2 {
+        return Err("Invalid SCS V2 header".to_string());
+    }
+
+    let entry_table_count = u32::from_le_bytes([
+        header_buf[12],
+        header_buf[13],
+        header_buf[14],
+        header_buf[15],
+    ]) as usize;
+    let entry_table_compressed_size = u32::from_le_bytes([
+        header_buf[16],
+        header_buf[17],
+        header_buf[18],
+        header_buf[19],
+    ]) as usize;
+    let metadata_table_size = u32::from_le_bytes([
+        header_buf[20],
+        header_buf[21],
+        header_buf[22],
+        header_buf[23],
+    ]) as usize;
+    let metadata_table_compressed_size = u32::from_le_bytes([
+        header_buf[24],
+        header_buf[25],
+        header_buf[26],
+        header_buf[27],
+    ]) as usize;
+
+    let entry_table_offset = u64::from_le_bytes(header_buf[28..36].try_into().unwrap());
+    let metadata_table_offset = u64::from_le_bytes(header_buf[36..44].try_into().unwrap());
+
+    // Read Entry Table
+    file.seek(SeekFrom::Start(entry_table_offset))
+        .map_err(|e| e.to_string())?;
+    let mut entry_table_raw = vec![0u8; entry_table_compressed_size];
+    file.read_exact(&mut entry_table_raw)
+        .map_err(|e| e.to_string())?;
+
+    // `.tlmp` archives (TrucklineMP) can store tables uncompressed while the
+    // header's size fields still differ, so only inflate when the zlib magic
+    // is actually present.
+    let is_zlib =
+        |data: &[u8]| data.len() >= 2 && data[0] == 0x78 && matches!(data[1], 0x01 | 0x9c | 0xda);
+    let entry_table_bytes =
+        if entry_table_compressed_size != entry_table_count * 16 && is_zlib(&entry_table_raw) {
+            let mut decoder = flate2::read::ZlibDecoder::new(&entry_table_raw[..]);
+            let mut out = Vec::with_capacity(entry_table_count * 16);
+            decoder.read_to_end(&mut out).map_err(|e| e.to_string())?;
+            out
+        } else {
+            entry_table_raw
+        };
+
+    // Read Metadata Table
+    file.seek(SeekFrom::Start(metadata_table_offset))
+        .map_err(|e| e.to_string())?;
+    let mut metadata_table_raw = vec![0u8; metadata_table_compressed_size];
+    file.read_exact(&mut metadata_table_raw)
+        .map_err(|e| e.to_string())?;
+
+    let metadata_table_bytes =
+        if metadata_table_compressed_size != metadata_table_size && is_zlib(&metadata_table_raw) {
+            let mut decoder = flate2::read::ZlibDecoder::new(&metadata_table_raw[..]);
+            let mut out = Vec::with_capacity(metadata_table_size);
+            decoder.read_to_end(&mut out).map_err(|e| e.to_string())?;
+            out
+        } else {
+            metadata_table_raw
+        };
+
+    let file_arc = Arc::new(Mutex::new(file));
+    let mut entries = Entries::new(salt);
+
+    for i in 0..entry_table_count {
+        let off = i * 16;
+        let hash = u64::from_le_bytes(entry_table_bytes[off..off + 8].try_into().unwrap());
+        let metadata_index =
+            u32::from_le_bytes(entry_table_bytes[off + 8..off + 12].try_into().unwrap()) as usize;
+        let metadata_count =
+            u16::from_le_bytes([entry_table_bytes[off + 12], entry_table_bytes[off + 13]]) as usize;
+        let flags = entry_table_bytes[off + 14];
+        let is_directory = (flags & 0x01) != 0;
+
+        let mut assoc_plain_offset = 0u64;
+        let mut assoc_compressed_size = 0u32;
+        let mut assoc_uncompressed_size = 0u32;
+        let mut assoc_compression = 0u8;
+        let mut image_meta: Option<ImageMeta> = None;
+
+        for j in 0..metadata_count {
+            let meta_hdr_off = 4 * (metadata_index + j);
+            if meta_hdr_off + 4 > metadata_table_bytes.len() {
+                continue;
+            }
+            let index = (u32::from_le_bytes([
+                metadata_table_bytes[meta_hdr_off],
+                metadata_table_bytes[meta_hdr_off + 1],
+                metadata_table_bytes[meta_hdr_off + 2],
+                0,
+            ])) as usize;
+            let meta_type = metadata_table_bytes[meta_hdr_off + 3];
+
+            let entry_off = 4 * index;
+            if meta_type == 1 && entry_off + 8 <= metadata_table_bytes.len() {
+                // ImageMeta
+                let width = u16::from_le_bytes([
+                    metadata_table_bytes[entry_off],
+                    metadata_table_bytes[entry_off + 1],
+                ]) as u32
+                    + 1;
+                let height = u16::from_le_bytes([
+                    metadata_table_bytes[entry_off + 2],
+                    metadata_table_bytes[entry_off + 3],
+                ]) as u32
+                    + 1;
+                let img_val = u32::from_le_bytes([
+                    metadata_table_bytes[entry_off + 4],
+                    metadata_table_bytes[entry_off + 5],
+                    metadata_table_bytes[entry_off + 6],
+                    metadata_table_bytes[entry_off + 7],
+                ]);
+                let mipmap_count = 1 + (img_val & 0xf);
+                let format = (img_val >> 4) & 0xff;
+                let is_cube = ((img_val >> 12) & 0b11) != 0;
+                image_meta = Some(ImageMeta {
+                    width,
+                    height,
+                    mipmap_count,
+                    format,
+                    is_cube,
+                });
+            } else if (meta_type == 129 || meta_type == 128 || meta_type == 132)
+                && entry_off + 16 <= metadata_table_bytes.len()
+            {
+                // Plain / Directory / MipTail Meta
+                let packed_comp = u32::from_le_bytes([
+                    metadata_table_bytes[entry_off],
+                    metadata_table_bytes[entry_off + 1],
+                    metadata_table_bytes[entry_off + 2],
+                    metadata_table_bytes[entry_off + 3],
+                ]);
+                assoc_compressed_size = packed_comp & 0x0f_ff_ff_ff;
+                assoc_compression = ((packed_comp & 0xf0_00_00_00) >> 28) as u8;
+                assoc_uncompressed_size = u32::from_le_bytes([
+                    metadata_table_bytes[entry_off + 4],
+                    metadata_table_bytes[entry_off + 5],
+                    metadata_table_bytes[entry_off + 6],
+                    metadata_table_bytes[entry_off + 7],
+                ]) & 0x0f_ff_ff_ff;
+                let raw_offset = u32::from_le_bytes([
+                    metadata_table_bytes[entry_off + 12],
+                    metadata_table_bytes[entry_off + 13],
+                    metadata_table_bytes[entry_off + 14],
+                    metadata_table_bytes[entry_off + 15],
+                ]);
+                assoc_plain_offset = (raw_offset as u64) * 16;
+            }
+        }
+
+        let metadata = EntryV2Metadata {
+            offset: assoc_plain_offset,
+            compressed_size: assoc_compressed_size,
+            uncompressed_size: assoc_uncompressed_size,
+            compression: assoc_compression,
+        };
+
+        if is_directory {
+            // Read directory content to get subdirectories and files
+            let dir_entry = ScsV2FileEntry {
+                file: file_arc.clone(),
+                metadata,
+                image_meta: None,
+            };
+            let mut subdirectories = Vec::new();
+            let mut files = Vec::new();
+
+            if let Ok(data) = dir_entry.read() {
+                if data.len() >= 4 {
+                    let num_strings =
+                        u32::from_le_bytes([data[0], data[1], data[2], data[3]]) as usize;
+                    if data.len() >= 4 + num_strings {
+                        let string_lengths = &data[4..4 + num_strings];
+                        let mut curr = 4 + num_strings;
+                        for &len in string_lengths {
+                            let len = len as usize;
+                            if curr + len <= data.len() {
+                                if let Ok(s) = std::str::from_utf8(&data[curr..curr + len]) {
+                                    if let Some(name) = s.strip_prefix('/') {
+                                        subdirectories.push(name.to_string());
+                                    } else {
+                                        files.push(s.to_string());
+                                    }
+                                }
+                                curr += len;
+                            }
+                        }
+                    }
+                }
+            }
+
+            entries.directories.insert(
+                hash,
+                DirectoryEntry {
+                    hash,
+                    subdirectories,
+                    files,
+                },
+            );
+        } else {
+            entries.files.insert(
+                hash,
+                Arc::new(ScsV2FileEntry {
+                    file: file_arc.clone(),
+                    metadata,
+                    image_meta,
+                }),
+            );
+        }
+    }
+
+    Ok(entries)
+}
+
+// --- HashFS V1 ---
+
+fn parse_scs_v1(mut file: File, _path: &Path) -> Result<Entries, String> {
+    let mut header_buf = [0u8; 20];
+    file.read_exact(&mut header_buf)
+        .map_err(|e| e.to_string())?;
+
+    let salt = u16::from_le_bytes([header_buf[6], header_buf[7]]);
+    let num_entries = u32::from_le_bytes([
+        header_buf[12],
+        header_buf[13],
+        header_buf[14],
+        header_buf[15],
+    ]) as usize;
+    let entries_offset = u32::from_le_bytes([
+        header_buf[16],
+        header_buf[17],
+        header_buf[18],
+        header_buf[19],
+    ]) as u64;
+
+    file.seek(SeekFrom::Start(entries_offset))
+        .map_err(|e| e.to_string())?;
+
+    let table_size = num_entries * 32;
+    let mut table_buf = vec![0u8; table_size];
+    file.read_exact(&mut table_buf).map_err(|e| e.to_string())?;
+
+    let file_arc = Arc::new(Mutex::new(file));
+    let mut entries = Entries::new(salt);
+
+    for i in 0..num_entries {
+        let entry_buf = &table_buf[i * 32..(i + 1) * 32];
+
+        let hash = u64::from_le_bytes(entry_buf[0..8].try_into().unwrap());
+        let offset = u64::from_le_bytes(entry_buf[8..16].try_into().unwrap());
+        let flags = u32::from_le_bytes(entry_buf[16..20].try_into().unwrap());
+        let _crc = u32::from_le_bytes(entry_buf[20..24].try_into().unwrap());
+        let uncompressed_size = u32::from_le_bytes(entry_buf[24..28].try_into().unwrap());
+        let compressed_size = u32::from_le_bytes(entry_buf[28..32].try_into().unwrap());
+
+        let is_directory = (flags & 0x01) != 0;
+        let is_compressed = (flags & 0x02) != 0;
+
+        let metadata = EntryV2Metadata {
+            offset,
+            compressed_size,
+            uncompressed_size,
+            compression: if is_compressed { 1 } else { 0 },
+        };
+
+        if is_directory {
+            let dir_file = ScsV2FileEntry {
+                file: file_arc.clone(),
+                metadata,
+                image_meta: None,
+            };
+            let mut subdirectories = Vec::new();
+            let mut files = Vec::new();
+            if let Ok(data) = dir_file.read() {
+                if let Ok(text) = std::str::from_utf8(&data) {
+                    for line in text.lines() {
+                        let line = line.trim();
+                        if line.is_empty() {
+                            continue;
+                        }
+                        if let Some(name) = line.strip_prefix('*') {
+                            subdirectories.push(name.to_string());
+                        } else {
+                            files.push(line.to_string());
+                        }
+                    }
+                }
+            }
+            entries.directories.insert(
+                hash,
+                DirectoryEntry {
+                    hash,
+                    subdirectories,
+                    files,
+                },
+            );
+        } else {
+            entries.files.insert(
+                hash,
+                Arc::new(ScsV2FileEntry {
+                    file: file_arc.clone(),
+                    metadata,
+                    image_meta: None,
+                }),
+            );
+        }
+    }
+
+    Ok(entries)
+}
+
+// --- ZIP Archive ---
+
+struct ZipFileEntry {
+    file: Arc<Mutex<File>>,
+    data_start: u64,
+    compressed_size: usize,
+    uncompressed_size: usize,
+    compression_method: u16,
+}
+
+impl FileEntry for ZipFileEntry {
+    fn read(&self) -> Result<Vec<u8>, String> {
+        let mut file = self.file.lock().unwrap();
+        file.seek(SeekFrom::Start(self.data_start))
+            .map_err(|e| e.to_string())?;
+
+        let mut raw = vec![0u8; self.compressed_size];
+        file.read_exact(&mut raw).map_err(|e| e.to_string())?;
+
+        match self.compression_method {
+            0 => Ok(raw),
+            8 => {
+                let mut out = vec![0u8; self.uncompressed_size];
+                deflate_decompress(&raw, &mut out)?;
+                Ok(out)
+            }
+            m => Err(format!("Unsupported zip compression method {}", m)),
+        }
+    }
+}
+
+fn parse_zip(file: File, path: &Path) -> Result<Entries, String> {
+    let mut zip = zip::ZipArchive::new(file).map_err(|e| e.to_string())?;
+    let path_str = path.to_string_lossy();
+    let is_pl_rebuild = path_str.contains("PL_Rebuilding") && path_str.contains("def");
+    let is_dlc_support = path_str.contains("dlcsupport");
+
+    let read_file = File::open(path).map_err(|e| e.to_string())?;
+    let file_arc = Arc::new(Mutex::new(read_file));
+    let mut entries = Entries::new(0);
+
+    let mut dir_tree: HashMap<String, (Vec<String>, Vec<String>)> = HashMap::default();
+
+    for i in 0..zip.len() {
+        let zfile = zip.by_index(i).map_err(|e| e.to_string())?;
+        let mut name = zfile.name().to_string();
+
+        if (is_pl_rebuild || is_dlc_support) && name.contains('/') {
+            name = name.split('/').skip(1).collect::<Vec<_>>().join("/");
+        }
+
+        let path_obj = Path::new(&name);
+        let parent = path_obj
+            .parent()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let parent = if parent == "." { String::new() } else { parent };
+        let filename = path_obj
+            .file_name()
+            .map(|f| f.to_string_lossy().to_string())
+            .unwrap_or_default();
+
+        if !filename.is_empty() {
+            let entry = dir_tree
+                .entry(parent)
+                .or_insert_with(|| (Vec::new(), Vec::new()));
+            if zfile.size() > 0 {
+                if !entry.1.contains(&filename) {
+                    entry.1.push(filename);
+                }
+            } else {
+                if !entry.0.contains(&filename) {
+                    entry.0.push(filename);
+                }
+            }
+        }
+
+        let compression_method = match zfile.compression() {
+            zip::CompressionMethod::Stored => 0,
+            zip::CompressionMethod::Deflated => 8,
+            _ => 99,
+        };
+
+        if zfile.size() > 0 {
+            let hash = city64(&name, 0);
+            entries.files.insert(
+                hash,
+                Arc::new(ZipFileEntry {
+                    file: file_arc.clone(),
+                    data_start: zfile.data_start(),
+                    compressed_size: zfile.compressed_size() as usize,
+                    uncompressed_size: zfile.size() as usize,
+                    compression_method,
+                }),
+            );
+        }
+    }
+
+    for (dir_name, (subdirs, files)) in dir_tree {
+        let hash = city64(&dir_name, 0);
+        entries.directories.insert(
+            hash,
+            DirectoryEntry {
+                hash,
+                subdirectories: subdirs,
+                files,
+            },
+        );
+    }
+
+    Ok(entries)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::open_archive;
+    use std::io::Write;
+
+    #[test]
+    fn reads_stored_and_deflated_files_from_a_zip() {
+        let path = std::env::temp_dir().join(format!("scs-parser-{}.zip", std::process::id()));
+        let mut zip = zip::ZipWriter::new(std::fs::File::create(&path).expect("temp file"));
+        let text = "city_data : city.riga {}\n".repeat(50);
+        for (name, method) in [
+            ("def/stored.sii", zip::CompressionMethod::Stored),
+            ("def/deflated.sii", zip::CompressionMethod::Deflated),
+        ] {
+            let options = zip::write::SimpleFileOptions::default().compression_method(method);
+            zip.start_file(name, options).expect("start file");
+            zip.write_all(text.as_bytes()).expect("write file");
+        }
+        zip.finish().expect("finish zip");
+
+        let entries = open_archive(&path).expect("open archive");
+        let directory = entries.get_directory("def").expect("def directory");
+        assert_eq!(directory.files, ["stored.sii", "deflated.sii"]);
+        for name in ["def/stored.sii", "def/deflated.sii"] {
+            let data = entries.get_file(name).expect("file").read().expect("read");
+            assert_eq!(data, text.as_bytes(), "{name}");
+        }
+        drop(entries);
+        std::fs::remove_file(path).expect("remove temp file");
+    }
+}
