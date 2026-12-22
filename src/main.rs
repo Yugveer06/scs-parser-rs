@@ -1,9 +1,13 @@
 use clap::Parser;
+use rayon::prelude::*;
 use rustc_hash::FxHashMap as HashMap;
 use scs_parser::json_writer::write_json_array;
 use scs_parser::{map_files, sector};
 use std::fs;
 use std::path::{Path, PathBuf};
+
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 /// Bump on any field added to or changed in the files listed in `rawFacts.json`.
 const RAW_FACTS_VERSION: u32 = 2;
@@ -238,98 +242,161 @@ fn main() {
 
             fs::create_dir_all(&args.output_dir).expect("Failed to create output directory");
 
-            let map_name = result.map_name.clone();
+            let map_name = &result.map_name;
             let only_defs = result.only_defs;
+            let output_dir = &args.output_dir;
 
-            if only_defs {
-                write_defs(&args.output_dir, &map_name, &result.defs);
-            } else {
-                write_json_array(
-                    &args.output_dir.join(format!("{}-nodes.json", map_name)),
-                    &result.nodes,
-                )
-                .expect("Failed to write JSON file");
-                write_json_array(
-                    &args.output_dir.join(format!("{}-roads.json", map_name)),
-                    &result.roads,
-                )
-                .expect("Failed to write JSON file");
-                write_json_array(
-                    &args.output_dir.join(format!("{}-prefabs.json", map_name)),
-                    &result.prefabs,
-                )
-                .expect("Failed to write JSON file");
-                write_json_array(
-                    &args.output_dir.join(format!("{}-models.json", map_name)),
-                    &result.models,
-                )
-                .expect("Failed to write JSON file");
-                write_json_array(
-                    &args.output_dir.join(format!("{}-signs.json", map_name)),
-                    &result.signs,
-                )
-                .expect("Failed to write JSON file");
-                write_json_array(
-                    &args.output_dir.join(format!("{}-triggers.json", map_name)),
-                    &result.triggers,
-                )
-                .expect("Failed to write JSON file");
-                write_json_array(
-                    &args.output_dir.join(format!("{}-mapAreas.json", map_name)),
-                    &result.map_areas,
-                )
-                .expect("Failed to write JSON file");
-                write_json_array(
-                    &args.output_dir.join(format!("{}-cities.json", map_name)),
-                    &result.cities,
-                )
-                .expect("Failed to write JSON file");
-                write_json_array(
-                    &args.output_dir.join(format!("{}-companies.json", map_name)),
-                    &result.companies,
-                )
-                .expect("Failed to write JSON file");
-                write_json_array(
-                    &args.output_dir.join(format!("{}-cutscenes.json", map_name)),
-                    &result.cutscenes,
-                )
-                .expect("Failed to write JSON file");
-                write_json_array(
-                    &args.output_dir.join(format!("{}-dividers.json", map_name)),
-                    &result.dividers,
-                )
-                .expect("Failed to write JSON file");
-                write_json_array(
-                    &args.output_dir.join(format!("{}-pois.json", map_name)),
-                    &result.pois,
-                )
-                .expect("Failed to write JSON file");
-                write_json_array(
-                    &args.output_dir.join(format!("{}-elevation.json", map_name)),
-                    &result.elevation,
-                )
-                .expect("Failed to write JSON file");
-                write_json_array(
-                    &args
-                        .output_dir
-                        .join(format!("{}-trajectories.json", map_name)),
-                    &result.trajectories,
-                )
-                .expect("Failed to write JSON file");
-                write_json_array(
-                    &args.output_dir.join(format!("{}-ferries.json", map_name)),
-                    &result.ferries,
-                )
-                .expect("Failed to write JSON file");
-                write_defs(&args.output_dir, &map_name, &result.defs);
+            type WriteJob<'a> = (usize, Box<dyn FnOnce() -> std::io::Result<()> + Send + 'a>);
+            let mut json_jobs: Vec<WriteJob<'_>> = Vec::new();
+
+            if !only_defs {
+                json_jobs.push((
+                    result.nodes.len(),
+                    Box::new(|| {
+                        write_json_array(
+                            &output_dir.join(format!("{map_name}-nodes.json")),
+                            &result.nodes,
+                        )
+                    }),
+                ));
+                json_jobs.push((
+                    result.roads.len(),
+                    Box::new(|| {
+                        write_json_array(
+                            &output_dir.join(format!("{map_name}-roads.json")),
+                            &result.roads,
+                        )
+                    }),
+                ));
+                json_jobs.push((
+                    result.elevation.len(),
+                    Box::new(|| {
+                        write_json_array(
+                            &output_dir.join(format!("{map_name}-elevation.json")),
+                            &result.elevation,
+                        )
+                    }),
+                ));
+                json_jobs.push((
+                    result.prefabs.len(),
+                    Box::new(|| {
+                        write_json_array(
+                            &output_dir.join(format!("{map_name}-prefabs.json")),
+                            &result.prefabs,
+                        )
+                    }),
+                ));
+                json_jobs.push((
+                    result.models.len(),
+                    Box::new(|| {
+                        write_json_array(
+                            &output_dir.join(format!("{map_name}-models.json")),
+                            &result.models,
+                        )
+                    }),
+                ));
+                json_jobs.push((
+                    result.signs.len(),
+                    Box::new(|| {
+                        write_json_array(
+                            &output_dir.join(format!("{map_name}-signs.json")),
+                            &result.signs,
+                        )
+                    }),
+                ));
+                json_jobs.push((
+                    result.dividers.len(),
+                    Box::new(|| {
+                        write_json_array(
+                            &output_dir.join(format!("{map_name}-dividers.json")),
+                            &result.dividers,
+                        )
+                    }),
+                ));
+                json_jobs.push((
+                    result.map_areas.len(),
+                    Box::new(|| {
+                        write_json_array(
+                            &output_dir.join(format!("{map_name}-mapAreas.json")),
+                            &result.map_areas,
+                        )
+                    }),
+                ));
+                json_jobs.push((
+                    result.triggers.len(),
+                    Box::new(|| {
+                        write_json_array(
+                            &output_dir.join(format!("{map_name}-triggers.json")),
+                            &result.triggers,
+                        )
+                    }),
+                ));
+                json_jobs.push((
+                    result.companies.len(),
+                    Box::new(|| {
+                        write_json_array(
+                            &output_dir.join(format!("{map_name}-companies.json")),
+                            &result.companies,
+                        )
+                    }),
+                ));
+                json_jobs.push((
+                    result.cutscenes.len(),
+                    Box::new(|| {
+                        write_json_array(
+                            &output_dir.join(format!("{map_name}-cutscenes.json")),
+                            &result.cutscenes,
+                        )
+                    }),
+                ));
+                json_jobs.push((
+                    result.pois.len(),
+                    Box::new(|| {
+                        write_json_array(
+                            &output_dir.join(format!("{map_name}-pois.json")),
+                            &result.pois,
+                        )
+                    }),
+                ));
+                json_jobs.push((
+                    result.trajectories.len(),
+                    Box::new(|| {
+                        write_json_array(
+                            &output_dir.join(format!("{map_name}-trajectories.json")),
+                            &result.trajectories,
+                        )
+                    }),
+                ));
+                json_jobs.push((
+                    result.ferries.len(),
+                    Box::new(|| {
+                        write_json_array(
+                            &output_dir.join(format!("{map_name}-ferries.json")),
+                            &result.ferries,
+                        )
+                    }),
+                ));
             }
 
             for (kind, records) in &result.detail {
-                write_json_array(
-                    &args.output_dir.join(format!("{map_name}-{kind}.json")),
-                    records,
-                )
-                .expect("Failed to write detail sidecar");
+                let path = output_dir.join(format!("{map_name}-{kind}.json"));
+                json_jobs.push((
+                    records.len(),
+                    Box::new(move || write_json_array(&path, records)),
+                ));
+            }
+
+            let mut def_names: Vec<&String> = result.defs.keys().collect();
+            def_names.sort();
+            for name in def_names {
+                let collection = &result.defs[name];
+                let filename = format!("{map_name}-{name}.json");
+                println!("writing {} entries to {}...", collection.len(), filename);
+                let path = output_dir.join(filename);
+                json_jobs.push((
+                    collection.len(),
+                    Box::new(move || write_json_array(&path, collection)),
+                ));
             }
 
             // Lets a reader refuse output whose version or fields it does not know.
@@ -353,25 +420,28 @@ fn main() {
                     "ferries": ["uid", "prefabUid", "nodeUid", "token", "connections"]
                 }
             });
-            fs::write(
-                args.output_dir.join(format!("{map_name}-rawFacts.json")),
-                serde_json::to_string_pretty(&contract).unwrap(),
-            )
-            .expect("Failed to write raw-facts contract");
+            let contract_path = output_dir.join(format!("{map_name}-rawFacts.json"));
+            let contract_bytes = serde_json::to_string_pretty(&contract).unwrap();
 
+            let png_output_dir = output_dir.join("icons");
             if !only_defs {
-                let png_output_dir = args.output_dir.join("icons");
                 println!(
                     "writing {} .png files to {}...",
                     result.icons.len(),
                     png_output_dir.display()
                 );
                 fs::create_dir_all(&png_output_dir).expect("Failed to create icons directory");
-                for (name, data) in result.icons {
-                    fs::write(png_output_dir.join(format!("{}.png", name)), data)
-                        .expect("Failed to write PNG file");
-                }
             }
+
+            let icons = if only_defs { None } else { Some(&result.icons) };
+            write_outputs_and_contract(
+                json_jobs,
+                &contract_path,
+                &contract_bytes,
+                &png_output_dir,
+                icons,
+            )
+            .expect("Failed to write output files");
 
             print_time("JSON write");
 
@@ -396,21 +466,57 @@ fn main() {
     }
 }
 
-fn write_defs(output_dir: &Path, map_name: &str, defs: &HashMap<String, Vec<serde_json::Value>>) {
-    let mut names: Vec<&String> = defs.keys().collect();
-    names.sort();
-    for name in names {
-        let collection = &defs[name];
-        let filename = format!("{}-{}.json", map_name, name);
-        println!("writing {} entries to {}...", collection.len(), filename);
-        write_json_array(&output_dir.join(&filename), collection)
-            .expect("Failed to write JSON file");
+fn write_icons_parallel(
+    png_output_dir: &Path,
+    icons: &HashMap<String, Vec<u8>>,
+) -> std::io::Result<()> {
+    // Group case-colliding names so case-insensitive filesystems preserve
+    // deterministic map-iteration overwrite order while case-sensitive
+    // filesystems still write every file.
+    let mut groups: HashMap<String, Vec<(&str, &[u8])>> =
+        HashMap::with_capacity_and_hasher(icons.len(), Default::default());
+    for (name, data) in icons {
+        groups
+            .entry(name.to_lowercase())
+            .or_default()
+            .push((name.as_str(), data.as_slice()));
     }
+    let groups: Vec<Vec<(&str, &[u8])>> = groups.into_values().collect();
+    groups.par_iter().try_for_each(|group| {
+        for (name, data) in group {
+            fs::write(png_output_dir.join(format!("{name}.png")), data)?;
+        }
+        Ok(())
+    })
+}
+
+fn write_outputs_and_contract<'a>(
+    mut json_jobs: Vec<(usize, Box<dyn FnOnce() -> std::io::Result<()> + Send + 'a>)>,
+    contract_path: &Path,
+    contract_bytes: &str,
+    png_output_dir: &Path,
+    icons: Option<&HashMap<String, Vec<u8>>>,
+) -> std::io::Result<()> {
+    // Largest files first so Rayon starts the longest writes immediately.
+    json_jobs.sort_by(|a, b| b.0.cmp(&a.0));
+
+    let (json_res, png_res) = rayon::join(
+        || json_jobs.into_par_iter().try_for_each(|(_, job)| job()),
+        || match icons {
+            Some(icons) => write_icons_parallel(png_output_dir, icons),
+            None => Ok(()),
+        },
+    );
+    json_res?;
+    png_res?;
+    // Publish the contract only after every JSON and icon file it describes succeeded.
+    fs::write(contract_path, contract_bytes)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::write_json_array;
+    use super::{write_icons_parallel, write_json_array, write_outputs_and_contract};
+    use rustc_hash::FxHashMap as HashMap;
     use serde_json::json;
     use std::fs;
 
@@ -451,5 +557,81 @@ mod tests {
         assert!(contents.ends_with("}\n]\n") || contents.ends_with("}\n]"));
 
         let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn parallel_icon_writes_are_deterministic_on_case_collisions() {
+        let dir =
+            std::env::temp_dir().join(format!("scs-parser-icons-case-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let mut icons = HashMap::default();
+        icons.insert("Test".to_string(), b"UPPER".to_vec());
+        icons.insert("test".to_string(), b"lower".to_vec());
+        for i in 0..32 {
+            icons.insert(format!("icon_{i}"), format!("payload_{i}").into_bytes());
+        }
+
+        let expected_last = icons
+            .iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case("test"))
+            .last()
+            .map(|(_, v)| v.clone())
+            .unwrap();
+
+        for _ in 0..20 {
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            write_icons_parallel(&dir, &icons).unwrap();
+            let got = fs::read(dir.join("test.png")).unwrap();
+            if dir.join("Test.png").exists() && fs::read(dir.join("Test.png")).unwrap() == got {
+                assert_eq!(got, expected_last);
+            } else {
+                // Case-sensitive filesystem keeps both files distinct.
+                assert_eq!(fs::read(dir.join("Test.png")).unwrap(), b"UPPER");
+                assert_eq!(got, b"lower");
+            }
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn contract_is_not_published_when_a_json_write_fails() {
+        let dir =
+            std::env::temp_dir().join(format!("scs-parser-contract-fail-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let blocked = dir.join("europe-trafficLanes.json");
+        fs::create_dir(&blocked).unwrap();
+        let contract = dir.join("europe-rawFacts.json");
+
+        for _ in 0..20 {
+            let _ = fs::remove_file(&contract);
+            let mut jobs: Vec<(usize, Box<dyn FnOnce() -> std::io::Result<()> + Send>)> =
+                Vec::new();
+            let blocked_path = blocked.clone();
+            jobs.push((
+                10,
+                Box::new(move || write_json_array(&blocked_path, &[json!({"a": 1})])),
+            ));
+            for i in 0..8 {
+                let p = dir.join(format!("ok-{i}.json"));
+                jobs.push((
+                    1,
+                    Box::new(move || write_json_array(&p, &[json!({"i": i})])),
+                ));
+            }
+            let res = write_outputs_and_contract(jobs, &contract, "{}", &dir, None);
+            assert!(res.is_err());
+            assert!(
+                !contract.exists(),
+                "rawFacts.json must not exist after a failed JSON write"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

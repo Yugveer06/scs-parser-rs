@@ -1,13 +1,89 @@
-use crate::ffi::{city64, deflate_decompress, gdeflate_decompress};
+use crate::ffi::{
+    city64, deflate_decompress, deflate_decompress_exact, gdeflate_decompress, zlib_decompress,
+    DecompressError,
+};
 use byteorder::{LittleEndian, ReadBytesExt};
 // Deterministic hasher: std HashMap seeds randomly per process, which made
 // iteration order - and therefore duplicate-token winner selection - vary
 // between identical runs.
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
+use std::cell::RefCell;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+
+const GDEFLATE_TILE_SIZE: usize = 64 * 1024;
+
+thread_local! {
+    static GDEFLATE_TILE_BUF: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
+
+#[cfg(unix)]
+fn read_exact_at(file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    file.read_exact_at(buf, offset)
+}
+
+#[cfg(windows)]
+fn read_exact_at(file: &File, mut buf: &mut [u8], mut offset: u64) -> std::io::Result<()> {
+    use std::os::windows::fs::FileExt;
+    while !buf.is_empty() {
+        match file.seek_read(buf, offset) {
+            Ok(0) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "failed to fill whole buffer",
+                ));
+            }
+            Ok(n) => {
+                buf = &mut buf[n..];
+                offset += n as u64;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+fn decompress_zlib(raw: &[u8], expected_size: usize) -> Result<Vec<u8>, String> {
+    let mut out = vec![0u8; expected_size];
+    match zlib_decompress(raw, &mut out) {
+        Ok(actual) => {
+            out.truncate(actual);
+            Ok(out)
+        }
+        Err(DecompressError::InsufficientSpace) => {
+            let mut decoder = flate2::read::ZlibDecoder::new(raw);
+            let mut fallback = Vec::with_capacity(expected_size);
+            decoder
+                .read_to_end(&mut fallback)
+                .map_err(|e| e.to_string())?;
+            Ok(fallback)
+        }
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+fn decompress_deflate(raw: &[u8], expected_size: usize) -> Result<Vec<u8>, String> {
+    let mut out = vec![0u8; expected_size];
+    match deflate_decompress(raw, &mut out) {
+        Ok(actual) => {
+            out.truncate(actual);
+            Ok(out)
+        }
+        Err(DecompressError::InsufficientSpace) => {
+            let mut decoder = flate2::read::DeflateDecoder::new(raw);
+            let mut fallback = Vec::with_capacity(expected_size);
+            decoder
+                .read_to_end(&mut fallback)
+                .map_err(|e| e.to_string())?;
+            Ok(fallback)
+        }
+        Err(e) => Err(e.to_string()),
+    }
+}
 
 pub trait FileEntry: Send + Sync {
     fn read(&self) -> Result<Vec<u8>, String>;
@@ -142,38 +218,28 @@ struct ImageMeta {
 }
 
 struct ScsV2FileEntry {
-    file: Arc<Mutex<File>>,
+    file: Arc<File>,
     metadata: EntryV2Metadata,
     image_meta: Option<ImageMeta>,
 }
 
 impl FileEntry for ScsV2FileEntry {
     fn read(&self) -> Result<Vec<u8>, String> {
-        let mut file = self.file.lock().unwrap();
-        file.seek(SeekFrom::Start(self.metadata.offset))
-            .map_err(|e| e.to_string())?;
         let mut raw = vec![0u8; self.metadata.compressed_size as usize];
-        file.read_exact(&mut raw).map_err(|e| e.to_string())?;
+        read_exact_at(&self.file, &mut raw, self.metadata.offset).map_err(|e| e.to_string())?;
 
         let decompressed = match self.metadata.compression {
             0 => raw,
-            1 => {
-                let mut decoder = flate2::read::ZlibDecoder::new(&raw[..]);
-                let mut out = Vec::with_capacity(self.metadata.uncompressed_size as usize);
-                decoder.read_to_end(&mut out).map_err(|e| e.to_string())?;
-                out
-            }
-            2 => {
-                let mut decoder = flate2::read::DeflateDecoder::new(&raw[..]);
-                let mut out = Vec::with_capacity(self.metadata.uncompressed_size as usize);
-                decoder.read_to_end(&mut out).map_err(|e| e.to_string())?;
-                out
-            }
+            1 => decompress_zlib(&raw, self.metadata.uncompressed_size as usize)?,
+            2 => decompress_deflate(&raw, self.metadata.uncompressed_size as usize)?,
             3 => {
                 if raw.len() < 12 {
                     return Err("GDeflate data too small".to_string());
                 }
                 let num_tiles = u16::from_le_bytes([raw[2], raw[3]]) as usize;
+                if num_tiles == 0 {
+                    return Err("Invalid GDeflate tile count".to_string());
+                }
                 let tile_offsets_bytes = (num_tiles - 1) * 4;
                 let tile_offsets_start = 12;
                 let tile_offsets_end = tile_offsets_start + tile_offsets_bytes;
@@ -181,38 +247,48 @@ impl FileEntry for ScsV2FileEntry {
                     return Err("Invalid GDeflate tile offsets".to_string());
                 }
 
-                let mut tile_offsets = Vec::with_capacity(num_tiles - 1);
-                for i in 0..(num_tiles - 1) {
-                    let idx = tile_offsets_start + i * 4;
-                    tile_offsets.push(u32::from_le_bytes([
-                        raw[idx],
-                        raw[idx + 1],
-                        raw[idx + 2],
-                        raw[idx + 3],
-                    ]) as usize);
-                }
-
                 let tiles_data = &raw[tile_offsets_end..];
-                let k_default_tile_size = 64 * 1024;
-                let mut output_buffer = vec![0u8; self.metadata.uncompressed_size as usize];
+                let uncompressed_size = self.metadata.uncompressed_size as usize;
+                let mut output_buffer = vec![0u8; uncompressed_size];
 
                 for tile_index in 0..num_tiles {
                     let tile_start = if tile_index == 0 {
                         0
                     } else {
-                        tile_offsets[tile_index - 1]
+                        let idx = tile_offsets_start + (tile_index - 1) * 4;
+                        u32::from_le_bytes([raw[idx], raw[idx + 1], raw[idx + 2], raw[idx + 3]])
+                            as usize
                     };
+                    if tile_start > tiles_data.len() {
+                        return Err("Invalid GDeflate tile offset".to_string());
+                    }
                     let tile_data = &tiles_data[tile_start..];
-                    let mut output_tile_buffer = vec![0u8; k_default_tile_size];
-                    gdeflate_decompress(tile_data, &mut output_tile_buffer)?;
-
-                    let output_offset = tile_index * k_default_tile_size;
-                    let to_copy = std::cmp::min(
-                        k_default_tile_size,
-                        self.metadata.uncompressed_size as usize - output_offset,
-                    );
-                    output_buffer[output_offset..output_offset + to_copy]
-                        .copy_from_slice(&output_tile_buffer[..to_copy]);
+                    let output_offset = tile_index * GDEFLATE_TILE_SIZE;
+                    if output_offset >= uncompressed_size {
+                        break;
+                    }
+                    let remaining = uncompressed_size - output_offset;
+                    if remaining >= GDEFLATE_TILE_SIZE {
+                        gdeflate_decompress(
+                            tile_data,
+                            &mut output_buffer[output_offset..output_offset + GDEFLATE_TILE_SIZE],
+                        )?;
+                    } else {
+                        GDEFLATE_TILE_BUF.with(|cell| -> Result<(), String> {
+                            let mut tile_buf = cell.borrow_mut();
+                            if tile_buf.len() < GDEFLATE_TILE_SIZE {
+                                tile_buf.resize(GDEFLATE_TILE_SIZE, 0);
+                            }
+                            let actual = gdeflate_decompress(
+                                tile_data,
+                                &mut tile_buf[..GDEFLATE_TILE_SIZE],
+                            )?;
+                            let to_copy = actual.min(remaining);
+                            output_buffer[output_offset..output_offset + to_copy]
+                                .copy_from_slice(&tile_buf[..to_copy]);
+                            Ok(())
+                        })?;
+                    }
                 }
                 output_buffer
             }
@@ -316,10 +392,7 @@ fn parse_scs_v2(mut file: File, _path: &Path) -> Result<Entries, String> {
         |data: &[u8]| data.len() >= 2 && data[0] == 0x78 && matches!(data[1], 0x01 | 0x9c | 0xda);
     let entry_table_bytes =
         if entry_table_compressed_size != entry_table_count * 16 && is_zlib(&entry_table_raw) {
-            let mut decoder = flate2::read::ZlibDecoder::new(&entry_table_raw[..]);
-            let mut out = Vec::with_capacity(entry_table_count * 16);
-            decoder.read_to_end(&mut out).map_err(|e| e.to_string())?;
-            out
+            decompress_zlib(&entry_table_raw, entry_table_count * 16)?
         } else {
             entry_table_raw
         };
@@ -333,15 +406,12 @@ fn parse_scs_v2(mut file: File, _path: &Path) -> Result<Entries, String> {
 
     let metadata_table_bytes =
         if metadata_table_compressed_size != metadata_table_size && is_zlib(&metadata_table_raw) {
-            let mut decoder = flate2::read::ZlibDecoder::new(&metadata_table_raw[..]);
-            let mut out = Vec::with_capacity(metadata_table_size);
-            decoder.read_to_end(&mut out).map_err(|e| e.to_string())?;
-            out
+            decompress_zlib(&metadata_table_raw, metadata_table_size)?
         } else {
             metadata_table_raw
         };
 
-    let file_arc = Arc::new(Mutex::new(file));
+    let file_arc = Arc::new(file);
     let mut entries = Entries::new(salt);
 
     for i in 0..entry_table_count {
@@ -522,7 +592,7 @@ fn parse_scs_v1(mut file: File, _path: &Path) -> Result<Entries, String> {
     let mut table_buf = vec![0u8; table_size];
     file.read_exact(&mut table_buf).map_err(|e| e.to_string())?;
 
-    let file_arc = Arc::new(Mutex::new(file));
+    let file_arc = Arc::new(file);
     let mut entries = Entries::new(salt);
 
     for i in 0..num_entries {
@@ -594,7 +664,7 @@ fn parse_scs_v1(mut file: File, _path: &Path) -> Result<Entries, String> {
 // --- ZIP Archive ---
 
 struct ZipFileEntry {
-    file: Arc<Mutex<File>>,
+    file: Arc<File>,
     data_start: u64,
     compressed_size: usize,
     uncompressed_size: usize,
@@ -603,23 +673,27 @@ struct ZipFileEntry {
 
 impl FileEntry for ZipFileEntry {
     fn read(&self) -> Result<Vec<u8>, String> {
-        let mut file = self.file.lock().unwrap();
-        file.seek(SeekFrom::Start(self.data_start))
-            .map_err(|e| e.to_string())?;
-
         let mut raw = vec![0u8; self.compressed_size];
-        file.read_exact(&mut raw).map_err(|e| e.to_string())?;
+        read_exact_at(&self.file, &mut raw, self.data_start).map_err(|e| e.to_string())?;
 
         match self.compression_method {
             0 => Ok(raw),
             8 => {
                 let mut out = vec![0u8; self.uncompressed_size];
-                deflate_decompress(&raw, &mut out)?;
+                deflate_decompress_exact(&raw, &mut out)?;
                 Ok(out)
             }
             m => Err(format!("Unsupported zip compression method {}", m)),
         }
     }
+}
+
+#[derive(Default)]
+struct ZipDirBuilder {
+    subdirs: Vec<String>,
+    subdirs_seen: HashSet<String>,
+    files: Vec<String>,
+    files_seen: HashSet<String>,
 }
 
 fn parse_zip(file: File, path: &Path) -> Result<Entries, String> {
@@ -629,10 +703,10 @@ fn parse_zip(file: File, path: &Path) -> Result<Entries, String> {
     let is_dlc_support = path_str.contains("dlcsupport");
 
     let read_file = File::open(path).map_err(|e| e.to_string())?;
-    let file_arc = Arc::new(Mutex::new(read_file));
+    let file_arc = Arc::new(read_file);
     let mut entries = Entries::new(0);
 
-    let mut dir_tree: HashMap<String, (Vec<String>, Vec<String>)> = HashMap::default();
+    let mut dir_tree: HashMap<String, ZipDirBuilder> = HashMap::default();
 
     for i in 0..zip.len() {
         let zfile = zip.by_index(i).map_err(|e| e.to_string())?;
@@ -654,17 +728,13 @@ fn parse_zip(file: File, path: &Path) -> Result<Entries, String> {
             .unwrap_or_default();
 
         if !filename.is_empty() {
-            let entry = dir_tree
-                .entry(parent)
-                .or_insert_with(|| (Vec::new(), Vec::new()));
+            let entry = dir_tree.entry(parent).or_default();
             if zfile.size() > 0 {
-                if !entry.1.contains(&filename) {
-                    entry.1.push(filename);
+                if entry.files_seen.insert(filename.clone()) {
+                    entry.files.push(filename);
                 }
-            } else {
-                if !entry.0.contains(&filename) {
-                    entry.0.push(filename);
-                }
+            } else if entry.subdirs_seen.insert(filename.clone()) {
+                entry.subdirs.push(filename);
             }
         }
 
@@ -689,14 +759,14 @@ fn parse_zip(file: File, path: &Path) -> Result<Entries, String> {
         }
     }
 
-    for (dir_name, (subdirs, files)) in dir_tree {
+    for (dir_name, builder) in dir_tree {
         let hash = city64(&dir_name, 0);
         entries.directories.insert(
             hash,
             DirectoryEntry {
                 hash,
-                subdirectories: subdirs,
-                files,
+                subdirectories: builder.subdirs,
+                files: builder.files,
             },
         );
     }
@@ -706,8 +776,16 @@ fn parse_zip(file: File, path: &Path) -> Result<Entries, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::open_archive;
+    use super::{
+        decompress_deflate, decompress_zlib, open_archive, EntryV2Metadata, FileEntry,
+        ScsV2FileEntry, ZipFileEntry,
+    };
+    use flate2::write::{DeflateEncoder, ZlibEncoder};
+    use flate2::Compression;
+    use rayon::prelude::*;
+    use std::fs::File;
     use std::io::Write;
+    use std::sync::Arc;
 
     #[test]
     fn reads_stored_and_deflated_files_from_a_zip() {
@@ -733,5 +811,177 @@ mod tests {
         }
         drop(entries);
         std::fs::remove_file(path).expect("remove temp file");
+    }
+
+    #[test]
+    fn reads_zip_entries_concurrently_and_dedups_directory_preserving_order() {
+        let path = std::env::temp_dir().join(format!(
+            "PL_Rebuilding_def_concurrent_{}.zip",
+            std::process::id()
+        ));
+        let mut zip = zip::ZipWriter::new(std::fs::File::create(&path).expect("temp file"));
+        let expected: Vec<(String, Vec<u8>)> = (0..64)
+            .map(|i| {
+                let name = format!("map/sec_{i:03}.base");
+                let payload = format!("sector-{i}-").repeat(200 + i * 7).into_bytes();
+                (name, payload)
+            })
+            .collect();
+        let deflated = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        for (name, payload) in &expected {
+            zip.start_file(format!("a/{name}"), deflated)
+                .expect("start file");
+            zip.write_all(payload).expect("write file");
+        }
+        // After stripping the leading prefix, this collides with `map/sec_000.base`
+        // and must not produce a duplicate entry in the directory listing.
+        zip.start_file(format!("b/{}", expected[0].0), deflated)
+            .expect("dup file");
+        zip.write_all(&expected[0].1).expect("write dup");
+        zip.finish().expect("finish zip");
+
+        let entries = open_archive(&path).expect("open archive");
+        let dir = entries.get_directory("map").expect("map dir");
+        let expected_names: Vec<String> = (0..64).map(|i| format!("sec_{i:03}.base")).collect();
+        assert_eq!(dir.files, expected_names);
+
+        expected.par_iter().for_each(|(name, payload)| {
+            let entry = entries.get_file(name).expect("entry");
+            for _ in 0..4 {
+                assert_eq!(entry.read().expect("read"), *payload);
+            }
+        });
+
+        drop(entries);
+        std::fs::remove_file(path).expect("remove temp file");
+    }
+
+    #[test]
+    fn decompress_zlib_and_deflate_handle_exact_oversized_and_undersized_hints() {
+        let payload = b"scs-hashfs-payload-".repeat(300);
+
+        let mut ze = ZlibEncoder::new(Vec::new(), Compression::default());
+        ze.write_all(&payload).unwrap();
+        let zlib_bytes = ze.finish().unwrap();
+
+        let mut de = DeflateEncoder::new(Vec::new(), Compression::default());
+        de.write_all(&payload).unwrap();
+        let deflate_bytes = de.finish().unwrap();
+
+        for hint in [0, 16, payload.len() - 1, payload.len(), payload.len() + 128] {
+            assert_eq!(
+                decompress_zlib(&zlib_bytes, hint).expect("zlib"),
+                payload,
+                "zlib hint={hint}"
+            );
+            assert_eq!(
+                decompress_deflate(&deflate_bytes, hint).expect("deflate"),
+                payload,
+                "deflate hint={hint}"
+            );
+        }
+
+        assert!(decompress_zlib(b"not-zlib", 16).is_err());
+        assert!(decompress_deflate(b"\xff\xff\xff", 16).is_err());
+    }
+
+    fn gdeflate_stored_entry(payload: &[u8]) -> Vec<u8> {
+        assert!(!payload.is_empty() && payload.len() <= 32);
+        let mut raw = vec![0u8; 12];
+        // num_tiles = 1
+        raw[2..4].copy_from_slice(&1u16.to_le_bytes());
+        // Stream 0 packet: BFINAL=1 (1b), BTYPE=00 (2b), len (16b), payload[0] (8b).
+        let packet0 = 1u32 | ((payload.len() as u32) << 3) | ((payload[0] as u32) << 19);
+        raw.extend_from_slice(&packet0.to_le_bytes());
+        // Remaining bytes are popped from streams 1..len, one 32-bit packet each.
+        for &b in &payload[1..] {
+            raw.extend_from_slice(&(b as u32).to_le_bytes());
+        }
+        // Trailing 4-byte slack so libdeflate's 32-bit lookahead never reads past end.
+        raw.extend_from_slice(&0u32.to_le_bytes());
+        raw
+    }
+
+    #[test]
+    fn gdeflate_short_tile_zero_fills_instead_of_leaking_previous_entry() {
+        let path = std::env::temp_dir().join(format!(
+            "scs-parser-gdeflate-short-{}.bin",
+            std::process::id()
+        ));
+        let alpha = gdeflate_stored_entry(b"Alpha");
+        let gamma = gdeflate_stored_entry(b"Gamma");
+        let short_b = gdeflate_stored_entry(b"B");
+
+        let mut blob = Vec::new();
+        let alpha_off = blob.len() as u64;
+        blob.extend_from_slice(&alpha);
+        let gamma_off = blob.len() as u64;
+        blob.extend_from_slice(&gamma);
+        let short_off = blob.len() as u64;
+        blob.extend_from_slice(&short_b);
+        std::fs::write(&path, &blob).expect("write temp blob");
+
+        let file = Arc::new(File::open(&path).expect("open temp blob"));
+        let make_entry = |offset, compressed_size, uncompressed_size| ScsV2FileEntry {
+            file: file.clone(),
+            metadata: EntryV2Metadata {
+                offset,
+                compressed_size,
+                uncompressed_size,
+                compression: 3,
+            },
+            image_meta: None,
+        };
+
+        let first = make_entry(alpha_off, alpha.len() as u32, 5)
+            .read()
+            .expect("read alpha");
+        assert_eq!(first, b"Alpha");
+
+        let second_after_alpha = make_entry(short_off, short_b.len() as u32, 5)
+            .read()
+            .expect("read short after alpha");
+        assert_eq!(second_after_alpha, b"B\0\0\0\0");
+
+        let third = make_entry(gamma_off, gamma.len() as u32, 5)
+            .read()
+            .expect("read gamma");
+        assert_eq!(third, b"Gamma");
+
+        let second_after_gamma = make_entry(short_off, short_b.len() as u32, 5)
+            .read()
+            .expect("read short after gamma");
+        assert_eq!(second_after_gamma, b"B\0\0\0\0");
+
+        drop(file);
+        std::fs::remove_file(path).expect("remove temp blob");
+    }
+
+    #[test]
+    fn zip_entry_rejects_mismatched_declared_uncompressed_size() {
+        let path =
+            std::env::temp_dir().join(format!("scs-parser-zip-exact-{}.bin", std::process::id()));
+        let payload = b"hello world";
+        let mut enc = DeflateEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(payload).unwrap();
+        let compressed = enc.finish().unwrap();
+        std::fs::write(&path, &compressed).expect("write compressed");
+
+        let file = Arc::new(File::open(&path).expect("open compressed"));
+        let make_zip_entry = |declared_size| ZipFileEntry {
+            file: file.clone(),
+            data_start: 0,
+            compressed_size: compressed.len(),
+            uncompressed_size: declared_size,
+            compression_method: 8,
+        };
+
+        assert!(make_zip_entry(1).read().is_err());
+        assert_eq!(make_zip_entry(payload.len()).read().unwrap(), payload);
+        assert!(make_zip_entry(payload.len() + 9).read().is_err());
+
+        drop(file);
+        std::fs::remove_file(path).expect("remove compressed");
     }
 }

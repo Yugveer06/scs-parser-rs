@@ -716,10 +716,79 @@ fn check_reference<T: Eq + std::hash::Hash + std::fmt::Debug>(
     }
 }
 
-fn distance(ax: f64, ay: f64, bx: f64, by: f64) -> f64 {
+const SPLIT_THRESHOLD: f64 = 2.0;
+const SPLIT_THRESHOLD_SQ: f64 = SPLIT_THRESHOLD * SPLIT_THRESHOLD;
+
+#[inline]
+fn within_split_threshold(ax: f64, ay: f64, bx: f64, by: f64) -> bool {
     let dx = bx - ax;
     let dy = by - ay;
-    (dx * dx + dy * dy).sqrt()
+    dx.abs() < SPLIT_THRESHOLD
+        && dy.abs() < SPLIT_THRESHOLD
+        && (dx * dx + dy * dy) < SPLIT_THRESHOLD_SQ
+}
+
+#[inline]
+fn spatial_cell(coord: f64) -> i64 {
+    (coord * 0.5).floor() as i64
+}
+
+struct SegmentGrid {
+    heads: HashMap<(i64, i64), u32>,
+    entries: Vec<([f64; 4], u32)>,
+}
+
+impl SegmentGrid {
+    fn with_capacity(segment_count: usize) -> Self {
+        let cap = segment_count.saturating_mul(2);
+        Self {
+            heads: HashMap::with_capacity_and_hasher(cap, Default::default()),
+            entries: Vec::with_capacity(cap),
+        }
+    }
+
+    fn insert(&mut self, ax: f64, ay: f64, bx: f64, by: f64) {
+        if !ax.is_finite() || !ay.is_finite() || !bx.is_finite() || !by.is_finite() {
+            return;
+        }
+        self.insert_directed(ax, ay, bx, by);
+        self.insert_directed(bx, by, ax, ay);
+    }
+
+    #[inline]
+    fn insert_directed(&mut self, px: f64, py: f64, qx: f64, qy: f64) {
+        let key = (spatial_cell(px), spatial_cell(py));
+        let idx = self.entries.len() as u32;
+        let next = self.heads.insert(key, idx).unwrap_or(u32::MAX);
+        self.entries.push(([px, py, qx, qy], next));
+    }
+
+    fn matches(&self, rx0: f64, ry0: f64, rx1: f64, ry1: f64) -> bool {
+        if !rx0.is_finite() || !ry0.is_finite() || !rx1.is_finite() || !ry1.is_finite() {
+            return false;
+        }
+        let cx = spatial_cell(rx0);
+        let cy = spatial_cell(ry0);
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                let Some(&head) = self.heads.get(&(cx.wrapping_add(dx), cy.wrapping_add(dy)))
+                else {
+                    continue;
+                };
+                let mut idx = head;
+                while idx != u32::MAX {
+                    let ([px, py, qx, qy], next) = self.entries[idx as usize];
+                    if within_split_threshold(rx0, ry0, px, py)
+                        && within_split_threshold(rx1, ry1, qx, qy)
+                    {
+                        return true;
+                    }
+                    idx = next;
+                }
+            }
+        }
+        false
+    }
 }
 
 // Port of @truckermudgeon/map/prefabs.ts `toMapPosition`.
@@ -1610,98 +1679,105 @@ fn post_process(
     ferries = sorted_by_token(ferries);
 
     // Flag roads as possibly having terrain splitting them.
-    let threshold = 2.0;
+    let sector_list: Vec<&SectorMap> = sectors.values().collect();
+    let per_sector: Vec<(Vec<Road>, Vec<Divider>, usize)> = {
+        use rayon::prelude::*;
+        sector_list
+            .par_iter()
+            .map(|sm| {
+                let mut sector_roads: Vec<&Road> = Vec::new();
+                let mut sector_terrains: Vec<&Terrain> = Vec::new();
+                let mut sector_dividers: Vec<Divider> = Vec::new();
+                for item in sm.items.values() {
+                    match item {
+                        Item::Road(r) => sector_roads.push(r),
+                        Item::Terrain(t) => sector_terrains.push(t),
+                        Item::Building(b) => {
+                            if b.scheme == "scheme20" {
+                                sector_dividers.push(Divider::Building(b.clone()));
+                            }
+                        }
+                        Item::Curve(c)
+                            if c.subcurves.iter().all(|sc| sc.model != "0i03a")
+                                && c.subcurves.iter().all(|sc| sc.model != "0i03b") =>
+                        {
+                            sector_dividers.push(Divider::Curve(c.clone()));
+                        }
+                        _ => {}
+                    }
+                }
+
+                let mut sector_roads_out: Vec<Road> = Vec::with_capacity(sector_roads.len());
+                let mut sector_split_count = 0usize;
+
+                if !sector_roads.is_empty() {
+                    let divider_count = sector_terrains.len() + sector_dividers.len();
+                    let grid = if divider_count > 0 {
+                        let mut g = SegmentGrid::with_capacity(divider_count);
+                        for t in &sector_terrains {
+                            if let (Some(ts), Some(te)) = (
+                                nodes_by_uid.get(&t.start_node_uid.0),
+                                nodes_by_uid.get(&t.end_node_uid.0),
+                            ) {
+                                g.insert(ts.x, ts.y, te.x, te.y);
+                            }
+                        }
+                        for d in &sector_dividers {
+                            let (su, eu) = match d {
+                                Divider::Building(b) => (b.start_node_uid.0, b.end_node_uid.0),
+                                Divider::Curve(c) => (c.start_node_uid.0, c.end_node_uid.0),
+                            };
+                            if let (Some(ds), Some(de)) =
+                                (nodes_by_uid.get(&su), nodes_by_uid.get(&eu))
+                            {
+                                g.insert(ds.x, ds.y, de.x, de.y);
+                            }
+                        }
+                        Some(g)
+                    } else {
+                        None
+                    };
+
+                    for r in sector_roads {
+                        let (Some(r_start), Some(r_end)) = (
+                            nodes_by_uid.get(&r.start_node_uid.0),
+                            nodes_by_uid.get(&r.end_node_uid.0),
+                        ) else {
+                            continue;
+                        };
+                        let divided = grid
+                            .as_ref()
+                            .is_some_and(|g| g.matches(r_start.x, r_start.y, r_end.x, r_end.y));
+                        if divided {
+                            let mut r2 = r.clone();
+                            r2.maybe_divided = Some(true);
+                            sector_roads_out.push(r2);
+                            sector_split_count += 1;
+                        } else {
+                            sector_roads_out.push(r.clone());
+                        }
+                    }
+                }
+
+                (sector_roads_out, sector_dividers, sector_split_count)
+            })
+            .collect()
+    };
+
     let mut split_count = 0usize;
     let mut roads: Vec<Road> = Vec::new();
     let mut dividers: Vec<Divider> = Vec::new();
-    for sm in sectors.values() {
-        let mut sector_roads: Vec<&Road> = Vec::new();
-        let mut sector_terrains: Vec<&Terrain> = Vec::new();
-        let mut sector_dividers: Vec<Divider> = Vec::new();
-        for item in sm.items.values() {
-            match item {
-                Item::Road(r) => sector_roads.push(r),
-                Item::Terrain(t) => sector_terrains.push(t),
-                Item::Building(b) => {
-                    if b.scheme == "scheme20" {
-                        sector_dividers.push(Divider::Building(b.clone()));
-                    }
-                }
-                Item::Curve(c)
-                    if c.subcurves.iter().all(|sc| sc.model != "0i03a")
-                        && c.subcurves.iter().all(|sc| sc.model != "0i03b") =>
-                {
-                    sector_dividers.push(Divider::Curve(c.clone()));
-                }
-                _ => {}
-            }
-        }
-        for d in &sector_dividers {
-            let (su, eu) = match d {
+    for (sector_roads, sector_dividers, sector_splits) in per_sector {
+        split_count += sector_splits;
+        roads.extend(sector_roads);
+        for d in sector_dividers {
+            let (su, eu) = match &d {
                 Divider::Building(b) => (b.start_node_uid.0, b.end_node_uid.0),
                 Divider::Curve(c) => (c.start_node_uid.0, c.end_node_uid.0),
             };
             add_ref(&mut referenced_node_uids, &mut referenced_seen, su);
             add_ref(&mut referenced_node_uids, &mut referenced_seen, eu);
-            dividers.push(d.clone());
-        }
-        for r in &sector_roads {
-            let (Some(r_start), Some(r_end)) = (
-                nodes_by_uid.get(&r.start_node_uid.0),
-                nodes_by_uid.get(&r.end_node_uid.0),
-            ) else {
-                continue;
-            };
-            let splits = |d: &AnyDivider| -> bool {
-                let (t_start, t_end) = match d {
-                    AnyDivider::Terrain(t) => (
-                        nodes_by_uid.get(&t.start_node_uid.0),
-                        nodes_by_uid.get(&t.end_node_uid.0),
-                    ),
-                    AnyDivider::Building(b) => (
-                        nodes_by_uid.get(&b.start_node_uid.0),
-                        nodes_by_uid.get(&b.end_node_uid.0),
-                    ),
-                    AnyDivider::Curve(c) => (
-                        nodes_by_uid.get(&c.start_node_uid.0),
-                        nodes_by_uid.get(&c.end_node_uid.0),
-                    ),
-                };
-                let (Some(t_start), Some(t_end)) = (t_start, t_end) else {
-                    return false;
-                };
-                (distance(r_start.x, r_start.y, t_start.x, t_start.y) < threshold
-                    && distance(r_end.x, r_end.y, t_end.x, t_end.y) < threshold)
-                    || (distance(r_start.x, r_start.y, t_end.x, t_end.y) < threshold
-                        && distance(r_end.x, r_end.y, t_start.x, t_start.y) < threshold)
-            };
-            let mut divided = false;
-            for t in &sector_terrains {
-                if splits(&AnyDivider::Terrain(t)) {
-                    divided = true;
-                    break;
-                }
-            }
-            if !divided {
-                for d in &sector_dividers {
-                    let any = match d {
-                        Divider::Building(b) => AnyDivider::Building(b),
-                        Divider::Curve(c) => AnyDivider::Curve(c),
-                    };
-                    if splits(&any) {
-                        divided = true;
-                        break;
-                    }
-                }
-            }
-            if divided {
-                let mut r2 = (*r).clone();
-                r2.maybe_divided = Some(true);
-                roads.push(r2);
-                split_count += 1;
-            } else {
-                roads.push((*r).clone());
-            }
+            dividers.push(d);
         }
     }
     eprintln!(
@@ -1888,12 +1964,6 @@ fn sorted_by_token(mut v: Vec<Value>) -> Vec<Value> {
     v
 }
 
-enum AnyDivider<'a> {
-    Terrain(&'a Terrain),
-    Building(&'a Building),
-    Curve(&'a Curve),
-}
-
 impl Default for Poi {
     fn default() -> Self {
         Poi {
@@ -1911,5 +1981,110 @@ impl Default for Poi {
             label: None,
             node_uid: None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SegmentGrid, SPLIT_THRESHOLD};
+
+    fn naive_matches(segments: &[[f64; 4]], r: [f64; 4]) -> bool {
+        let dist_sq_sqrt = |ax: f64, ay: f64, bx: f64, by: f64| {
+            let dx = bx - ax;
+            let dy = by - ay;
+            (dx * dx + dy * dy).sqrt()
+        };
+        segments.iter().any(|&[tx0, ty0, tx1, ty1]| {
+            (dist_sq_sqrt(r[0], r[1], tx0, ty0) < SPLIT_THRESHOLD
+                && dist_sq_sqrt(r[2], r[3], tx1, ty1) < SPLIT_THRESHOLD)
+                || (dist_sq_sqrt(r[0], r[1], tx1, ty1) < SPLIT_THRESHOLD
+                    && dist_sq_sqrt(r[2], r[3], tx0, ty0) < SPLIT_THRESHOLD)
+        })
+    }
+
+    #[test]
+    fn segment_grid_matches_naive_on_boundaries_and_random_segments() {
+        let mut segments = vec![
+            // Cell boundary crossings at -2.0, 0.0, 2.0, 4.0
+            [0.0, 0.0, 10.0, 0.0],
+            [-2.0, -2.0, 2.0, 2.0],
+            [1.999_999, 1.999_999, 5.0, 5.0],
+            [f64::NAN, 0.0, 1.0, 1.0],
+        ];
+        // Clustered vertical highway + scattered segments.
+        let mut state = 0x1234_5678_9abc_def0u64;
+        let next_u64 = |s: &mut u64| -> u64 {
+            *s ^= *s << 13;
+            *s ^= *s >> 7;
+            *s ^= *s << 17;
+            *s
+        };
+        let next_f64 = |s: &mut u64| -> f64 { ((next_u64(s) as i64 % 2000) as f64) / 256.0 };
+        for _ in 0..300 {
+            let ax = next_f64(&mut state);
+            let ay = next_f64(&mut state);
+            let bx = ax + next_f64(&mut state);
+            let by = ay + next_f64(&mut state);
+            segments.push([ax, ay, bx, by]);
+        }
+
+        let mut grid = SegmentGrid::with_capacity(segments.len());
+        for &[ax, ay, bx, by] in &segments {
+            grid.insert(ax, ay, bx, by);
+        }
+
+        let boundary_queries = [
+            // Exact threshold (distance == 2.0 -> false)
+            [2.0, 0.0, 10.0, 0.0],
+            // 1 ULP below 2.0 -> true
+            [f64::from_bits(2.0_f64.to_bits() - 1), 0.0, 10.0, 0.0],
+            // Reversed endpoints across negative cell boundary
+            [2.0 + 1.5, 2.0, -2.0 - 1.5, -2.0],
+            // Crosses cell boundary near (1.999999, 1.999999)
+            [3.999_998, 1.999_999, 5.0, 6.999_999],
+            // Non-finite query
+            [f64::NAN, 0.0, 10.0, 0.0],
+            [0.0, f64::INFINITY, 10.0, 0.0],
+        ];
+        for r in boundary_queries {
+            assert_eq!(
+                grid.matches(r[0], r[1], r[2], r[3]),
+                naive_matches(&segments, r),
+                "boundary query={r:?}"
+            );
+        }
+
+        // Largest f64 below 4.0 has sqrt strictly below 2.0, so `d2 < 4.0` is exact.
+        let d2_minus_1_ulp = f64::from_bits(4.0_f64.to_bits() - 1);
+        assert!(d2_minus_1_ulp < 4.0 && d2_minus_1_ulp.sqrt() < 2.0);
+        let dx = std::f64::consts::SQRT_2;
+        let dy = f64::from_bits(dx.to_bits() - 1);
+        let r = [dx, dy, 10.0, 0.0];
+        assert_eq!(
+            grid.matches(r[0], r[1], r[2], r[3]),
+            naive_matches(&segments, r)
+        );
+
+        let mut hits = 0usize;
+        for _ in 0..2_000 {
+            let pick = next_u64(&mut state);
+            let base = segments[(pick as usize) % segments.len()];
+            let j0 = (next_f64(&mut state) * 0.5).clamp(-2.5, 2.5);
+            let j1 = (next_f64(&mut state) * 0.5).clamp(-2.5, 2.5);
+            let j2 = (next_f64(&mut state) * 0.5).clamp(-2.5, 2.5);
+            let j3 = (next_f64(&mut state) * 0.5).clamp(-2.5, 2.5);
+            let r = if pick & 1 == 0 {
+                [base[0] + j0, base[1] + j1, base[2] + j2, base[3] + j3]
+            } else {
+                [base[2] + j0, base[3] + j1, base[0] + j2, base[1] + j3]
+            };
+            let actual = grid.matches(r[0], r[1], r[2], r[3]);
+            let expected = naive_matches(&segments, r);
+            assert_eq!(actual, expected, "query={r:?}");
+            if actual {
+                hits += 1;
+            }
+        }
+        assert!(hits > 100, "expected meaningful hit coverage, got {hits}");
     }
 }

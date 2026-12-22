@@ -5,9 +5,24 @@ use serde::Serialize;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Uid(pub u64);
 
+const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
+
 impl Serialize for Uid {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        s.serialize_str(&format!("{:x}", self.0))
+        let mut buf = [0u8; 16];
+        let mut v = self.0;
+        let mut i = buf.len();
+        loop {
+            i -= 1;
+            buf[i] = HEX_DIGITS[(v & 0xf) as usize];
+            v >>= 4;
+            if v == 0 {
+                break;
+            }
+        }
+        // Safety: `buf[i..]` is populated exclusively from ASCII `HEX_DIGITS`.
+        let hex = unsafe { std::str::from_utf8_unchecked(&buf[i..]) };
+        s.serialize_str(hex)
     }
 }
 

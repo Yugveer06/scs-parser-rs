@@ -38,9 +38,10 @@ impl<'a> Formatter for JsFormatter<'a> {
             return writer.write_all(b"null");
         }
         if value.fract() == 0.0 && value.abs() < 9.223372036854776e18 {
-            writer.write_all((value as i64).to_string().as_bytes())
+            let mut buf = itoa::Buffer::new();
+            writer.write_all(buf.format(value as i64).as_bytes())
         } else {
-            writer.write_all(format!("{}", value).as_bytes())
+            write!(writer, "{value}")
         }
     }
 
@@ -259,72 +260,157 @@ impl<'a, W: Write + 'a> Serializer for &'a mut JsSerializer<W, JsFormatter<'stat
     }
 }
 
-// Streams a slice of items as a pretty-printed JSON array, one item per
-// element at indent level 1. Each item is serialized standalone and every
-// line is shifted by 2 spaces, producing byte-identical output to
-// pretty-serializing the whole array at once (PrettyFormatter indents each
-// nesting level by 2, and the array element indent is the item's line prefix).
-pub struct IndentWriter<W: Write> {
-    inner: W,
-    at_line_start: bool,
-}
-
-impl<W: Write> IndentWriter<W> {
-    pub fn new(inner: W) -> Self {
-        Self {
-            inner,
-            at_line_start: true,
-        }
-    }
-}
-
-impl<W: Write> Write for IndentWriter<W> {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        let mut i = 0;
-        while i < buf.len() {
-            if self.at_line_start && buf[i] != b'\n' {
-                self.inner.write_all(b"  ")?;
-                self.at_line_start = false;
-            }
-            let rest = &buf[i..];
-            if rest[0] == b'\n' {
-                self.inner.write_all(b"\n")?;
-                self.at_line_start = true;
-                i += 1;
-            } else {
-                let len = rest.iter().position(|&b| b == b'\n').unwrap_or(rest.len());
-                self.inner.write_all(&rest[..len])?;
-                i += len;
-            }
-        }
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.inner.flush()
-    }
-}
+const JSON_WRITER_BUF_CAPACITY: usize = 1024 * 1024;
 
 pub fn write_json_array<T: Serialize>(path: &Path, items: &[T]) -> io::Result<()> {
     let file = File::create(path)?;
-    let mut w = io::BufWriter::new(file);
-    w.write_all(b"[")?;
-    let mut first = true;
-    for item in items {
-        if !first {
-            w.write_all(b",")?;
-        }
-        w.write_all(b"\n")?;
-        let mut indented = IndentWriter::new(&mut w);
-        let mut ser = JsSerializer::new(&mut indented);
-        item.serialize(&mut ser)
-            .map_err(|e| io::Error::other(e.to_string()))?;
-        first = false;
-    }
-    if !first {
-        w.write_all(b"\n")?;
-    }
-    w.write_all(b"]")?;
+    let mut w = io::BufWriter::with_capacity(JSON_WRITER_BUF_CAPACITY, file);
+    let mut ser = JsSerializer::new(&mut w);
+    items
+        .serialize(&mut ser)
+        .map_err(|e| io::Error::other(e.to_string()))?;
     w.flush()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::Uid;
+    use serde_json::json;
+
+    fn reference_format_f64(value: f64) -> String {
+        if !value.is_finite() {
+            "null".to_string()
+        } else if value.fract() == 0.0 && value.abs() < 9.223372036854776e18 {
+            (value as i64).to_string()
+        } else {
+            format!("{value}")
+        }
+    }
+
+    fn js_format_f64(value: f64) -> String {
+        let mut out = Vec::new();
+        let mut fmt = JsFormatter::with_indent(b"  ");
+        fmt.write_f64(&mut out, value).unwrap();
+        String::from_utf8(out).unwrap()
+    }
+
+    #[test]
+    fn js_formatter_f64_matches_reference_across_edge_and_random_values() {
+        let edge_cases = [
+            0.0,
+            -0.0,
+            1.0,
+            -1.0,
+            38.0,
+            -42.0,
+            0.1,
+            0.2,
+            0.3,
+            -0.5,
+            1e-4,
+            1e-5,
+            1e-6,
+            1e-7,
+            1e-12,
+            -1e-9,
+            f64::MIN_POSITIVE,
+            f64::from_bits(1),
+            9.223372036854775e18,
+            9.223372036854776e18,
+            -9.223372036854776e18,
+            1e20,
+            -1e25,
+            f64::MAX,
+            f64::MIN,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            std::f64::consts::PI,
+            std::f64::consts::E,
+            std::f32::consts::PI as f64,
+        ];
+        for v in edge_cases {
+            assert_eq!(js_format_f64(v), reference_format_f64(v), "value={v:?}");
+        }
+
+        // Sweep pseudo-random f64 and f32-widened values covering coordinates,
+        // rotations, and subnormal/huge magnitudes.
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        for i in 0..20_000u64 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let v = match i % 4 {
+                0 => (state as i32) as f64 / 256.0,
+                1 => f32::from_bits(state as u32) as f64,
+                2 => f64::from_bits(state),
+                _ => ((state as i64) as f64) * 1e-12,
+            };
+            assert_eq!(
+                js_format_f64(v),
+                reference_format_f64(v),
+                "bits={:#x}",
+                v.to_bits()
+            );
+        }
+    }
+
+    #[test]
+    fn uid_serializes_identical_to_lowercase_hex() {
+        for v in [
+            0u64,
+            1,
+            9,
+            10,
+            15,
+            16,
+            0xff,
+            0x100,
+            0xdead_beef_cafe_babe,
+            u64::MAX,
+        ] {
+            let mut out = Vec::new();
+            Uid(v).serialize(&mut JsSerializer::new(&mut out)).unwrap();
+            assert_eq!(String::from_utf8(out).unwrap(), format!("\"{v:x}\""));
+        }
+    }
+
+    #[test]
+    fn direct_array_serialization_matches_pretty_layout() {
+        let path =
+            std::env::temp_dir().join(format!("scs-parser-layout-{}.json", std::process::id()));
+        let items = vec![
+            json!({"uid": Uid(0x1a0f), "x": 38.0, "y": -0.0, "z": 1.25, "nested": [1, 2], "emptyObj": {}, "emptyArr": [], "msg": "line1\nline2"}),
+            json!({"uid": Uid(0), "tiny": 1e-7, "bad": f64::NAN}),
+        ];
+        write_json_array(&path, &items).unwrap();
+        let actual = std::fs::read_to_string(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+
+        let expected = concat!(
+            "[\n",
+            "  {\n",
+            "    \"uid\": \"1a0f\",\n",
+            "    \"x\": 38,\n",
+            "    \"y\": 0,\n",
+            "    \"z\": 1.25,\n",
+            "    \"nested\": [\n",
+            "      1,\n",
+            "      2\n",
+            "    ],\n",
+            "    \"emptyObj\": {},\n",
+            "    \"emptyArr\": [],\n",
+            "    \"msg\": \"line1\\nline2\"\n",
+            "  },\n",
+            "  {\n",
+            "    \"uid\": \"0\",\n",
+            "    \"tiny\": 0.0000001,\n",
+            "    \"bad\": null\n",
+            "  }\n",
+            "]"
+        );
+        assert_eq!(actual, expected);
+    }
 }
