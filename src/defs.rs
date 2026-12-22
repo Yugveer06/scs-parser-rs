@@ -202,16 +202,20 @@ pub fn parse_def_files(entries: &CombinedEntries, application: &str) -> DefData 
 
     // ferries
     if let Some(ferry_dir) = entries.get_directory("def/ferry") {
-        for f in &ferry_dir.files {
-            if !f.ends_with(".sui") && !f.ends_with(".sii") {
-                continue;
-            }
-            let path = format!("def/ferry/{}", f);
-            if let Some(file) = entries.get_file(&path) {
-                if let Ok(raw) = file.read() {
-                    if let Some(json) = parse_sii_to_json(&path, &raw) {
-                        if let Some((token, val)) = process_ferry_json(&json, entries) {
-                            def_data.ferries.insert(token, val);
+        if let Some(ferry_connections) = parse_ferry_connections(entries) {
+            for f in &ferry_dir.files {
+                if !f.ends_with(".sui") && !f.ends_with(".sii") {
+                    continue;
+                }
+                let path = format!("def/ferry/{}", f);
+                if let Some(file) = entries.get_file(&path) {
+                    if let Ok(raw) = file.read() {
+                        if let Some(json) = parse_sii_to_json(&path, &raw) {
+                            if let Some((token, val)) =
+                                process_ferry_json(&json, &ferry_connections)
+                            {
+                                def_data.ferries.insert(token, val);
+                            }
                         }
                     }
                 }
@@ -576,17 +580,9 @@ fn process_company_json(obj: &Value, entries: &CombinedEntries) -> Option<(Strin
     Some((company_token, Value::Object(out)))
 }
 
-fn process_ferry_json(obj: &Value, entries: &CombinedEntries) -> Option<(String, Value)> {
-    let ferry_data = obj.get("ferryData")?.as_object()?;
-    let (k, raw_ferry) = ferry_data.iter().next()?;
-    let parts: Vec<&str> = k.split('.').collect();
-    let token = parts
-        .get(1)
-        .map(|s| s.to_string())
-        .unwrap_or_else(|| k.clone());
-
+fn parse_ferry_connections(entries: &CombinedEntries) -> Option<HashMap<String, Vec<Value>>> {
     let conn_dir = entries.get_directory("def/ferry/connection")?;
-    let mut connections: Vec<Value> = Vec::new();
+    let mut by_start: HashMap<String, Vec<Value>> = HashMap::default();
     for f in &conn_dir.files {
         let path = format!("def/ferry/connection/{}", f);
         let Some(file) = entries.get_file(&path) else {
@@ -606,9 +602,6 @@ fn process_ferry_json(obj: &Value, entries: &CombinedEntries) -> Option<(String,
         let (Some(start), Some(end)) = (parts.get(1), parts.get(2)) else {
             continue;
         };
-        if *start != token {
-            continue;
-        }
         let positions = connection
             .get("connectionPositions")
             .and_then(|v| v.as_array());
@@ -650,13 +643,37 @@ fn process_ferry_json(obj: &Value, entries: &CombinedEntries) -> Option<(String,
             "intermediatePoints".into(),
             Value::Array(intermediate_points),
         );
-        connections.push(Value::Object(c));
+        by_start
+            .entry((*start).to_string())
+            .or_default()
+            .push(Value::Object(c));
     }
-    connections.sort_by(|a, b| {
-        let ka = a.get("token").and_then(|v| v.as_str()).unwrap_or("");
-        let kb = b.get("token").and_then(|v| v.as_str()).unwrap_or("");
-        ka.cmp(kb)
-    });
+    for connections in by_start.values_mut() {
+        connections.sort_by(|a, b| {
+            let ka = a.get("token").and_then(|v| v.as_str()).unwrap_or("");
+            let kb = b.get("token").and_then(|v| v.as_str()).unwrap_or("");
+            ka.cmp(kb)
+        });
+    }
+    Some(by_start)
+}
+
+fn process_ferry_json(
+    obj: &Value,
+    connections_by_start: &HashMap<String, Vec<Value>>,
+) -> Option<(String, Value)> {
+    let ferry_data = obj.get("ferryData")?.as_object()?;
+    let (k, raw_ferry) = ferry_data.iter().next()?;
+    let parts: Vec<&str> = k.split('.').collect();
+    let token = parts
+        .get(1)
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| k.clone());
+
+    let connections = connections_by_start
+        .get(&token)
+        .cloned()
+        .unwrap_or_default();
 
     let mut out = Map::new();
     out.insert(
@@ -1262,4 +1279,139 @@ fn json_obj(kv: &[(&str, &str)]) -> Value {
         m.insert((*k).into(), Value::String((*v).to_string()));
     }
     Value::Object(m)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_def_files;
+    use crate::archive::{CombinedEntries, DirectoryEntry, Entries, FileEntry};
+    use crate::ffi::city64;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    struct CountingEntry {
+        data: Vec<u8>,
+        reads: Arc<AtomicUsize>,
+    }
+
+    impl FileEntry for CountingEntry {
+        fn read(&self) -> Result<Vec<u8>, String> {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            Ok(self.data.clone())
+        }
+    }
+
+    fn insert_file(entries: &mut Entries, path: &str, data: &str, reads: Arc<AtomicUsize>) {
+        entries.files.insert(
+            city64(path, 0),
+            Arc::new(CountingEntry {
+                data: data.as_bytes().to_vec(),
+                reads,
+            }),
+        );
+    }
+
+    fn insert_dir(entries: &mut Entries, path: &str, files: &[&str]) {
+        let hash = city64(path, 0);
+        entries.directories.insert(
+            hash,
+            DirectoryEntry {
+                hash,
+                files: files.iter().map(|s| (*s).to_string()).collect(),
+                subdirectories: vec![],
+            },
+        );
+    }
+
+    #[test]
+    fn parses_each_ferry_connection_once_across_many_ferries() {
+        let mut archive = Entries::new(0);
+        let ferry_reads = Arc::new(AtomicUsize::new(0));
+        let conn_reads = Arc::new(AtomicUsize::new(0));
+
+        insert_dir(
+            &mut archive,
+            "def/ferry",
+            &["calais.sui", "dover.sui", "hull.sui"],
+        );
+        insert_file(
+            &mut archive,
+            "def/ferry/calais.sui",
+            "ferry_data: ferry.calais {\n ferry_name: \"Calais\"\n}\n",
+            ferry_reads.clone(),
+        );
+        insert_file(
+            &mut archive,
+            "def/ferry/dover.sui",
+            "ferry_data: ferry.dover {\n ferry_name: \"Dover\"\n}\n",
+            ferry_reads.clone(),
+        );
+        insert_file(
+            &mut archive,
+            "def/ferry/hull.sui",
+            "ferry_data: ferry.hull {\n ferry_name: \"Hull\"\n}\n",
+            ferry_reads.clone(),
+        );
+
+        insert_dir(
+            &mut archive,
+            "def/ferry/connection",
+            &[
+                "calais_rotterdam.sii",
+                "calais_dover.sii",
+                "dover_calais.sii",
+            ],
+        );
+        insert_file(
+            &mut archive,
+            "def/ferry/connection/calais_rotterdam.sii",
+            "SiiNunit {\n ferry_connection : conn.calais.rotterdam {\n  price: 200\n  time: 120\n  distance: 300\n }\n}\n",
+            conn_reads.clone(),
+        );
+        insert_file(
+            &mut archive,
+            "def/ferry/connection/calais_dover.sii",
+            "SiiNunit {\n ferry_connection : conn.calais.dover {\n  price: 100\n  time: 60\n  distance: 50\n }\n}\n",
+            conn_reads.clone(),
+        );
+        insert_file(
+            &mut archive,
+            "def/ferry/connection/dover_calais.sii",
+            "SiiNunit {\n ferry_connection : conn.dover.calais {\n  price: 110\n  time: 65\n  distance: 50\n }\n}\n",
+            conn_reads.clone(),
+        );
+
+        let combined = CombinedEntries::new(vec![Arc::new(archive)]);
+        let defs = parse_def_files(&combined, "eut2");
+
+        // Each connection file must be read once, not once per ferry.
+        assert_eq!(conn_reads.load(Ordering::Relaxed), 3);
+
+        let calais = defs.ferries.get("calais").expect("calais");
+        let calais_conns = calais["connections"].as_array().unwrap();
+        let tokens: Vec<&str> = calais_conns
+            .iter()
+            .map(|c| c["token"].as_str().unwrap())
+            .collect();
+        assert_eq!(tokens, ["dover", "rotterdam"]);
+
+        let hull = defs.ferries.get("hull").expect("hull");
+        assert!(hull["connections"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn skips_ferries_when_connection_directory_is_missing() {
+        let mut archive = Entries::new(0);
+        let reads = Arc::new(AtomicUsize::new(0));
+        insert_dir(&mut archive, "def/ferry", &["calais.sui"]);
+        insert_file(
+            &mut archive,
+            "def/ferry/calais.sui",
+            "ferry_data: ferry.calais {\n ferry_name: \"Calais\"\n}\n",
+            reads,
+        );
+        let combined = CombinedEntries::new(vec![Arc::new(archive)]);
+        let defs = parse_def_files(&combined, "eut2");
+        assert!(defs.ferries.is_empty());
+    }
 }
