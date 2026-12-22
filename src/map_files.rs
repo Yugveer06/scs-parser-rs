@@ -955,6 +955,10 @@ fn to_def_data(def_data: &DefData, l10n: &HashMap<String, String>) -> HashMap<St
         sorted_by_token(values_with_tokens(&def_data.traffic_lanes)),
     );
     defs.insert(
+        "semaphoreProfiles".into(),
+        sorted_by_token(values_with_tokens(&def_data.semaphore_profiles)),
+    );
+    defs.insert(
         "prefabDescriptions".into(),
         sorted_by_token(values_with_tokens_serde(&def_data.prefabs)),
     );
@@ -1889,6 +1893,10 @@ fn post_process(
     defs.insert(
         "trafficLanes".into(),
         sorted_by_token(values_with_tokens(&def_data.traffic_lanes)),
+    );
+    defs.insert(
+        "semaphoreProfiles".into(),
+        sorted_by_token(values_with_tokens(&def_data.semaphore_profiles)),
     );
     defs.insert(
         "prefabDescriptions".into(),

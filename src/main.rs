@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 /// Bump on any field added to or changed in the files listed in `rawFacts.json`.
-const RAW_FACTS_VERSION: u32 = 2;
+const RAW_FACTS_VERSION: u32 = 3;
 
 #[derive(Parser, Debug)]
 #[command(author, version, about = "Parses ATS/ETS2 game data and outputs map JSON and PNG files.", long_about = None)]
@@ -412,10 +412,11 @@ fn main() {
                         "semaphores[]": ["intervals", "cycle", "profile"]
                     },
                     "roadDetails": ["itemFlags", "roadLook", "dlcGuard", "length", "rightLanesVariant", "leftLanesVariant", "rightTemplateVariant", "leftTemplateVariant", "rightEdgeRight", "rightEdgeLeft", "leftEdgeRight", "leftEdgeLeft", "rightProfile", "rightProfileCoef", "leftProfile", "leftProfileCoef", "rightTemplateLook", "leftTemplateLook", "rightRoadHeight", "leftRoadHeight"],
-                    "prefabDetails": ["itemFlags", "model", "variant", "parts", "nodeUids", "connectedItemUids", "ferryLink", "originIndex", "nodeTerrain"],
+                    "prefabDetails": ["itemFlags", "semaphoreProfile", "model", "variant", "parts", "nodeUids", "connectedItemUids", "ferryLink", "originIndex", "nodeTerrain"],
                     "signDetails": ["itemFlags", "token", "nodeUid", "look", "variant", "boards", "overrideTemplate", "overrideBoards", "items"],
                     "roadLooks": ["raw"],
                     "trafficLanes": ["class", "raw"],
+                    "semaphoreProfiles": ["class", "raw"],
                     "countries": ["raw"],
                     "ferries": ["uid", "prefabUid", "nodeUid", "token", "connections"]
                 }
