@@ -16,7 +16,7 @@ pub struct ModelDescription {
 }
 
 pub fn parse_model_pmg(buffer: &[u8]) -> Result<ModelDescription, String> {
-    if buffer.len() < 64 {
+    if buffer.len() < 72 {
         return Err("PMG buffer too short".to_string());
     }
 
@@ -25,7 +25,7 @@ pub fn parse_model_pmg(buffer: &[u8]) -> Result<ModelDescription, String> {
         return Err("unexpected PMG magic signature".to_string());
     }
 
-    let mut cursor = &buffer[28..];
+    let mut cursor = &buffer[32..];
     let cx = cursor
         .read_f32::<LittleEndian>()
         .map_err(|e| e.to_string())?;
@@ -65,4 +65,24 @@ pub fn parse_model_pmg(buffer: &[u8]) -> Result<ModelDescription, String> {
         end: Vec2 { x: ex, y: ez },
         height: ey - sy,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_the_ground_box_and_height() {
+        let mut buffer = vec![0x15];
+        buffer.extend_from_slice(b"gmP");
+        buffer.extend_from_slice(&[0xff; 28]);
+        for value in [1.0f32, 5.0, 2.0, 9.0, -3.0, -1.0, -4.0, 7.0, 11.0, 6.0] {
+            buffer.extend_from_slice(&value.to_le_bytes());
+        }
+        let model = parse_model_pmg(&buffer).unwrap();
+        assert_eq!((model.center.x, model.center.y), (1.0, 2.0));
+        assert_eq!((model.start.x, model.start.y), (-3.0, -4.0));
+        assert_eq!((model.end.x, model.end.y), (7.0, 6.0));
+        assert_eq!(model.height, 12.0);
+    }
 }
