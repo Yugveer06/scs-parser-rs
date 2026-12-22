@@ -530,13 +530,14 @@ pub fn parse_prefab_ppd(buffer: &[u8]) -> Result<PrefabDescription, String> {
     let mut semaphores = Vec::with_capacity(num_semaphores);
     if semaphores_ptr > 0 && semaphores_ptr < buffer.len() {
         let mut cur = &buffer[semaphores_ptr..];
+        let unknown_words = if version >= 24 { 5 } else { 1 };
         for _ in 0..num_semaphores {
             let px = cur.read_f32::<LittleEndian>().map_err(|e| e.to_string())?;
             let py = cur.read_f32::<LittleEndian>().map_err(|e| e.to_string())?;
             let pz = cur.read_f32::<LittleEndian>().map_err(|e| e.to_string())?;
-            let _qw = cur.read_f32::<LittleEndian>().map_err(|e| e.to_string())?;
+            let qw = cur.read_f32::<LittleEndian>().map_err(|e| e.to_string())?;
             let qx = cur.read_f32::<LittleEndian>().map_err(|e| e.to_string())?;
-            let _qy = cur.read_f32::<LittleEndian>().map_err(|e| e.to_string())?;
+            let qy = cur.read_f32::<LittleEndian>().map_err(|e| e.to_string())?;
             let qz = cur.read_f32::<LittleEndian>().map_err(|e| e.to_string())?;
 
             let sem_type = cur.read_u32::<LittleEndian>().map_err(|e| e.to_string())?;
@@ -549,13 +550,15 @@ pub fn parse_prefab_ppd(buffer: &[u8]) -> Result<PrefabDescription, String> {
             ];
             let cycle = cur.read_f32::<LittleEndian>().map_err(|e| e.to_string())?;
             let profile = cur.read_u64::<LittleEndian>().map_err(|e| e.to_string())?;
-            let _unk = cur.read_u32::<LittleEndian>().map_err(|e| e.to_string())?;
+            for _ in 0..unknown_words {
+                cur.read_u32::<LittleEndian>().map_err(|e| e.to_string())?;
+            }
 
             semaphores.push(PpdSemaphore {
                 x: px,
                 y: pz,
                 z: py,
-                rotation: f32::atan2(qz, qx),
+                rotation: get_xyzr([px, py, pz], [qw, qx, qy, qz]).rotation,
                 r#type: sem_type,
                 id,
                 intervals,
@@ -634,4 +637,51 @@ pub fn parse_prefab_ppd(buffer: &[u8]) -> Result<PrefabDescription, String> {
         nav_nodes,
         semaphores,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::f32::consts::{FRAC_1_SQRT_2, FRAC_PI_2};
+
+    /// A prefab with nothing but two semaphores, facing opposite ways.
+    fn prefab_with_semaphores(version: u32, record_words: usize) -> Vec<u8> {
+        let has_nav_nodes = version >= 22;
+        let counts = if has_nav_nodes { 11 } else { 10 };
+        let pointers = counts + 1;
+        let start = 1 + counts + pointers;
+        let mut words = vec![0u32; start];
+        words[0] = version;
+        words[1 + 3] = 2;
+        words[1 + counts + 3] = (start * 4) as u32;
+        for (id, qy) in [(0, FRAC_1_SQRT_2), (3, -FRAC_1_SQRT_2)] {
+            let mut record: Vec<u32> = [10.0 + id as f32, 1.0, 20.0, FRAC_1_SQRT_2, 0.0, qy, 0.0]
+                .map(f32::to_bits)
+                .to_vec();
+            record.extend([2, id]);
+            record.extend([15.0f32, 2.0, 23.0, 2.0, 21.0].map(f32::to_bits));
+            record.extend([1, 0]);
+            record.resize(record_words, 0);
+            words.extend(record);
+        }
+        words.into_iter().flat_map(u32::to_le_bytes).collect()
+    }
+
+    #[test]
+    fn reads_every_semaphore_of_old_and_new_prefabs() {
+        for (version, record_words) in [(21, 17), (23, 17), (25, 21)] {
+            let prefab = parse_prefab_ppd(&prefab_with_semaphores(version, record_words)).unwrap();
+            let [first, second] = prefab.semaphores.as_slice() else {
+                panic!("version {version}");
+            };
+            assert_eq!((first.id, second.id), (0, 3), "version {version}");
+            assert_eq!((second.x, second.y, second.z), (13.0, 20.0, 1.0));
+            assert_eq!(second.r#type, 2);
+            assert_eq!(second.intervals, [15.0, 2.0, 23.0, 2.0]);
+            assert_eq!(second.cycle, 21.0);
+            assert_eq!(second.profile, first.profile);
+            assert!((first.rotation.abs() - 2.0 * FRAC_PI_2).abs() < 1e-5);
+            assert!(second.rotation.abs() < 1e-5);
+        }
+    }
 }

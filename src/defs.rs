@@ -57,6 +57,9 @@ pub struct DefData {
     pub road_looks: HashMap<String, Value>,
     /// `traffic_lane.*` defs (class, speed, vehicle mask), as written in the game files.
     pub traffic_lanes: HashMap<String, Value>,
+    /// `semaphore_profile.*` defs (signal type and model per semaphore id), as
+    /// written in the game files.
+    pub semaphore_profiles: HashMap<String, Value>,
     pub signs: HashMap<String, Value>,
     pub models: HashMap<String, ModelDescriptionPlus>,
     pub vegetation: HashSet<String>,
@@ -270,7 +273,7 @@ pub fn parse_def_files(entries: &CombinedEntries, application: &str) -> DefData 
             };
             if !matches!(
                 kind,
-                "prefab" | "road_look" | "model" | "sign" | "traffic_lane"
+                "prefab" | "road_look" | "model" | "sign" | "traffic_lane" | "semaphore_profile"
             ) || rest.is_empty()
             {
                 continue;
@@ -310,6 +313,11 @@ pub fn parse_def_files(entries: &CombinedEntries, application: &str) -> DefData 
                     "traffic_lane" => {
                         for (token, val) in process_raw_unit_json(&json) {
                             def_data.traffic_lanes.insert(token, val);
+                        }
+                    }
+                    "semaphore_profile" => {
+                        for (token, val) in process_raw_unit_json(&json) {
+                            def_data.semaphore_profiles.insert(token, val);
                         }
                     }
                     _ => {}
