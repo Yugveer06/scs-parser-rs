@@ -9,7 +9,7 @@ use byteorder::{LittleEndian, ReadBytesExt};
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use std::cell::RefCell;
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -663,9 +663,11 @@ fn parse_scs_v1(mut file: File, _path: &Path) -> Result<Entries, String> {
 
 // --- ZIP Archive ---
 
+const ZIP_LOCAL_HEADER_SIZE: usize = 30;
+
 struct ZipFileEntry {
     file: Arc<File>,
-    data_start: u64,
+    header_start: u64,
     compressed_size: usize,
     uncompressed_size: usize,
     compression_method: u16,
@@ -673,8 +675,17 @@ struct ZipFileEntry {
 
 impl FileEntry for ZipFileEntry {
     fn read(&self) -> Result<Vec<u8>, String> {
+        let mut header = [0u8; ZIP_LOCAL_HEADER_SIZE];
+        read_exact_at(&self.file, &mut header, self.header_start).map_err(|e| e.to_string())?;
+        if !header.starts_with(b"PK\x03\x04") {
+            return Err("Invalid zip local file header".to_string());
+        }
+        let name_length = u16::from_le_bytes([header[26], header[27]]) as u64;
+        let extra_length = u16::from_le_bytes([header[28], header[29]]) as u64;
+        let data_start =
+            self.header_start + ZIP_LOCAL_HEADER_SIZE as u64 + name_length + extra_length;
         let mut raw = vec![0u8; self.compressed_size];
-        read_exact_at(&self.file, &mut raw, self.data_start).map_err(|e| e.to_string())?;
+        read_exact_at(&self.file, &mut raw, data_start).map_err(|e| e.to_string())?;
 
         match self.compression_method {
             0 => Ok(raw),
@@ -697,7 +708,7 @@ struct ZipDirBuilder {
 }
 
 fn parse_zip(file: File, path: &Path) -> Result<Entries, String> {
-    let mut zip = zip::ZipArchive::new(file).map_err(|e| e.to_string())?;
+    let zip = zip::ZipArchive::new(BufReader::new(file)).map_err(|e| e.to_string())?;
     let path_str = path.to_string_lossy();
     let is_pl_rebuild = path_str.contains("PL_Rebuilding") && path_str.contains("def");
     let is_dlc_support = path_str.contains("dlcsupport");
@@ -709,8 +720,12 @@ fn parse_zip(file: File, path: &Path) -> Result<Entries, String> {
     let mut dir_tree: HashMap<String, ZipDirBuilder> = HashMap::default();
 
     for i in 0..zip.len() {
-        let zfile = zip.by_index(i).map_err(|e| e.to_string())?;
-        let mut name = zfile.name().to_string();
+        // `by_index` would read every local header, which is slow on a large uncached archive.
+        let zfile = zip.by_index_data(i).map_err(|e| e.to_string())?;
+        let mut name = match zfile.name() {
+            Ok(name) => name.into_owned(),
+            Err(_) => String::from_utf8_lossy(zfile.name_raw()).into_owned(),
+        };
 
         if (is_pl_rebuild || is_dlc_support) && name.contains('/') {
             name = name.split('/').skip(1).collect::<Vec<_>>().join("/");
@@ -750,7 +765,7 @@ fn parse_zip(file: File, path: &Path) -> Result<Entries, String> {
                 hash,
                 Arc::new(ZipFileEntry {
                     file: file_arc.clone(),
-                    data_start: zfile.data_start(),
+                    header_start: zfile.header_start(),
                     compressed_size: zfile.compressed_size() as usize,
                     uncompressed_size: zfile.size() as usize,
                     compression_method,
@@ -778,7 +793,7 @@ fn parse_zip(file: File, path: &Path) -> Result<Entries, String> {
 mod tests {
     use super::{
         decompress_deflate, decompress_zlib, open_archive, EntryV2Metadata, FileEntry,
-        ScsV2FileEntry, ZipFileEntry,
+        ScsV2FileEntry, ZipFileEntry, ZIP_LOCAL_HEADER_SIZE,
     };
     use flate2::write::{DeflateEncoder, ZlibEncoder};
     use flate2::Compression;
@@ -966,12 +981,15 @@ mod tests {
         let mut enc = DeflateEncoder::new(Vec::new(), Compression::default());
         enc.write_all(payload).unwrap();
         let compressed = enc.finish().unwrap();
-        std::fs::write(&path, &compressed).expect("write compressed");
+        let mut local_file = b"PK\x03\x04".to_vec();
+        local_file.resize(ZIP_LOCAL_HEADER_SIZE, 0);
+        local_file.extend(&compressed);
+        std::fs::write(&path, &local_file).expect("write compressed");
 
         let file = Arc::new(File::open(&path).expect("open compressed"));
         let make_zip_entry = |declared_size| ZipFileEntry {
             file: file.clone(),
-            data_start: 0,
+            header_start: 0,
             compressed_size: compressed.len(),
             uncompressed_size: declared_size,
             compression_method: 8,

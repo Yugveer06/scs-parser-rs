@@ -11,6 +11,7 @@ use crate::sii::parse_sii_to_json;
 use crate::types::*;
 use serde_json::{Map as JsonMap, Value};
 // Deterministic hashers - see archive.rs.
+use rayon::prelude::*;
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use std::collections::hash_map::Entry;
 use std::collections::BTreeMap;
@@ -32,6 +33,7 @@ pub const ETS2_OTHER_ICONS: [&str; 12] = [
     "road_numbers_ico",
 ];
 
+#[derive(Default)]
 pub struct SectorMap {
     /// Sorted by uid, one item per uid.
     pub items: Vec<Item>,
@@ -140,83 +142,36 @@ pub fn parse_map_files(
         }
     };
 
-    let mut game_archives: Vec<Arc<Entries>> = Vec::new();
-    for p in game_archive_paths {
-        match crate::archive::open_archive(p) {
-            Ok(e) => game_archives.push(Arc::new(e)),
-            Err(e) => eprintln!("failed to open {}: {}", p.display(), e),
-        }
-    }
-    let mut mod_archives: Vec<Arc<Entries>> = Vec::new();
-    for p in mod_archive_paths {
-        match crate::archive::open_archive(p) {
-            Ok(e) => mod_archives.push(Arc::new(e)),
-            Err(e) => eprintln!("failed to open mod {}: {}", p.display(), e),
-        }
-    }
-
+    let game_archives = open_archives(game_archive_paths);
+    let mod_archives = open_archives(mod_archive_paths);
     let game_combined = CombinedEntries::new(game_archives.clone());
-    let combined = CombinedEntries::new(
-        game_archives
-            .iter()
-            .cloned()
-            .chain(mod_archives.iter().cloned())
-            .collect(),
-    );
+    let combined = CombinedEntries::new([game_archives, mod_archives.clone()].concat());
+    // Each mod replaces whole sectors and icons of the layers before it.
+    let layers: Vec<CombinedEntries> = std::iter::once(game_combined.clone())
+        .chain(
+            mod_archives
+                .into_iter()
+                .map(|archive| CombinedEntries::new(vec![archive])),
+        )
+        .collect();
 
     print_time("archive open");
 
     let application = parse_application(&game_combined);
     eprintln!("parsing application: {}", application);
 
-    let mut l10n = parse_locale_files(&game_combined)
-        .remove("en_us")
-        .unwrap_or_default();
+    let mut l10n: HashMap<String, String> = HashMap::default();
+    for layer in &layers {
+        l10n.extend(
+            parse_locale_files(layer)
+                .remove("en_us")
+                .unwrap_or_default(),
+        );
+    }
 
     let def_data = parse_def_files(&combined, &application);
 
     print_time("defs");
-
-    let mut icons: HashMap<String, Vec<u8>> = HashMap::default();
-    let mut sector_data: HashMap<String, SectorMap> = HashMap::default();
-    if !only_defs {
-        icons = parse_icon_mat_files(&game_combined);
-        let (_, s) = parse_sector_files(&game_combined, &application);
-        sector_data = s;
-    }
-
-    let mut success = 0usize;
-    let failure = 0usize;
-    for mod_archive in &mod_archives {
-        let mod_combined = CombinedEntries::new(vec![mod_archive.clone()]);
-        let mod_l10n = parse_locale_files(&mod_combined)
-            .remove("en_us")
-            .unwrap_or_default();
-        for (k, v) in mod_l10n {
-            l10n.insert(k, v);
-        }
-        if !only_defs {
-            let mod_icons = parse_icon_mat_files(&mod_combined);
-            for (k, v) in mod_icons {
-                icons.insert(k, v);
-            }
-            let (_, mod_sectors) = parse_sector_files(&mod_combined, &application);
-            for (k, v) in mod_sectors {
-                sector_data.insert(k, v);
-            }
-            success += 1;
-        }
-    }
-    if !mod_archives.is_empty() && !only_defs {
-        eprintln!(
-            "parsed {} / {} mod files, {} failed",
-            success,
-            mod_archives.len(),
-            failure
-        );
-    }
-
-    print_time("sector read+decompress+decode");
 
     let map_name = if application == "ats" {
         "usa"
@@ -236,6 +191,12 @@ pub fn parse_map_files(
             ..Default::default()
         });
     }
+
+    let icons = parse_icons(&layers);
+    print_time("icons");
+
+    let mut sector_data = parse_sectors(&layers, &application);
+    print_time("sectors");
 
     let mut detail: BTreeMap<&'static str, Vec<DetailRecord>> = DetailBody::KINDS
         .into_iter()
@@ -260,6 +221,24 @@ pub fn parse_map_files(
     print_time("post-process");
 
     Ok(MapFilesResult { icons, ..result })
+}
+
+fn open_archives(paths: &[PathBuf]) -> Vec<Arc<Entries>> {
+    let opened: Vec<Result<Entries, String>> = paths
+        .par_iter()
+        .map(|path| crate::archive::open_archive(path))
+        .collect();
+    paths
+        .iter()
+        .zip(opened)
+        .filter_map(|(path, archive)| match archive {
+            Ok(entries) => Some(Arc::new(entries)),
+            Err(e) => {
+                eprintln!("failed to open {}: {}", path.display(), e);
+                None
+            }
+        })
+        .collect()
 }
 
 fn parse_application(entries: &CombinedEntries) -> String {
@@ -376,10 +355,12 @@ fn set_item_xy(item: &mut Item, sx: i32, sy: i32) {
     }
 }
 
-pub fn parse_sector_files(
-    entries: &CombinedEntries,
-    application: &str,
-) -> (String, HashMap<String, SectorMap>) {
+struct SectorFiles {
+    position: (i32, i32),
+    files: Vec<Arc<dyn FileEntry>>,
+}
+
+fn find_sector_files(entries: &CombinedEntries, application: &str) -> HashMap<String, SectorFiles> {
     let app_map = if application == "ats" {
         "usa"
     } else {
@@ -397,7 +378,7 @@ pub fn parse_sector_files(
             .collect(),
         None => vec![app_map.to_string()],
     };
-    let mut jobs: Vec<(String, (i32, i32), Arc<dyn FileEntry>)> = Vec::new();
+    let mut sectors: HashMap<String, SectorFiles> = HashMap::default();
     for map in &maps {
         let Some(sector_root) = entries.get_directory(&format!("map/{}", map)) else {
             continue;
@@ -412,68 +393,87 @@ pub fn parse_sector_files(
         }
         for f in &base_files {
             let sector_key = f.trim_end_matches(".base").trim_end_matches(".aux");
-            let Some((sx, sy)) = parse_sector_key(sector_key) else {
+            let Some(position) = parse_sector_key(sector_key) else {
                 eprintln!("unexpected sector key \"{}\"", sector_key);
                 continue;
             };
             let Some(base_file) = entries.get_file(&format!("map/{}/{}", map, f)) else {
                 continue;
             };
-            jobs.push((sector_key.to_string(), (sx, sy), base_file));
+            sectors
+                .entry(sector_key.to_string())
+                .or_insert_with(|| SectorFiles {
+                    position,
+                    files: Vec::new(),
+                })
+                .files
+                .push(base_file);
         }
     }
-    use rayon::prelude::*;
-    let decoded: Vec<(String, (i32, i32), Option<crate::sector::SectorItems>)> = jobs
-        .par_iter()
-        .map(|(key, (sx, sy), file)| {
-            let raw = match file.read() {
-                Ok(r) => r,
-                Err(e) => {
-                    eprintln!("error reading map sector {}: {}", key, e);
-                    return (key.clone(), (*sx, *sy), None);
-                }
-            };
-            match parse_sector(&raw) {
-                Ok(Some(sec)) => (key.clone(), (*sx, *sy), Some(sec)),
-                Ok(None) => (key.clone(), (*sx, *sy), None),
-                Err(e) => {
-                    eprintln!("error parsing sector file {}: {}", key, e);
-                    (key.clone(), (*sx, *sy), None)
-                }
+    sectors
+}
+
+/// `None` when no file of the sector could be decoded.
+fn decode_sector(key: &str, sector_files: &SectorFiles) -> Option<SectorMap> {
+    let (sx, sy) = sector_files.position;
+    let mut sector_map: Option<SectorMap> = None;
+    for file in &sector_files.files {
+        let raw = match file.read() {
+            Ok(raw) => raw,
+            Err(e) => {
+                eprintln!("error reading map sector {}: {}", key, e);
+                continue;
             }
-        })
-        .collect();
-    let mut sectors: HashMap<String, SectorMap> = HashMap::default();
-    for (key, (sx, sy), sec) in decoded {
-        let Some(sec) = sec else {
-            continue;
         };
-        let sector_map = sectors.entry(key).or_insert_with(|| SectorMap {
-            items: Vec::new(),
-            nodes: Vec::new(),
-            detail: Vec::new(),
-        });
-        for mut record in sec.detail {
+        let decoded = match parse_sector(&raw) {
+            Ok(Some(decoded)) => decoded,
+            Ok(None) => continue,
+            Err(e) => {
+                eprintln!("error parsing sector file {}: {}", key, e);
+                continue;
+            }
+        };
+        let sector_map = sector_map.get_or_insert_with(SectorMap::default);
+        for mut record in decoded.detail {
             record.sector_x = sx;
             record.sector_y = sy;
             sector_map.detail.push(record);
         }
-        for mut item in sec.items {
+        for mut item in decoded.items {
             set_item_xy(&mut item, sx, sy);
             sector_map.items.push(item);
         }
-        for mut node in sec.nodes {
+        for mut node in decoded.nodes {
             node.sector_x = sx;
             node.sector_y = sy;
             sector_map.nodes.push(node);
         }
     }
-    for sector_map in sectors.values_mut() {
-        sort_by_uid_keep_last(&mut sector_map.items, Item::uid);
-        sector_map.items.shrink_to_fit();
-        sector_map.nodes.shrink_to_fit();
+    let mut sector_map = sector_map?;
+    sort_by_uid_keep_last(&mut sector_map.items, Item::uid);
+    sector_map.items.shrink_to_fit();
+    sector_map.nodes.shrink_to_fit();
+    Some(sector_map)
+}
+
+/// Decodes each sector from the last layer that has a readable version of it.
+fn parse_sectors(layers: &[CombinedEntries], application: &str) -> BTreeMap<String, SectorMap> {
+    let mut versions_by_key: BTreeMap<String, Vec<SectorFiles>> = BTreeMap::new();
+    for layer in layers {
+        for (key, sector_files) in find_sector_files(layer, application) {
+            versions_by_key.entry(key).or_default().push(sector_files);
+        }
     }
-    (maps.join("+"), sectors)
+    versions_by_key
+        .into_par_iter()
+        .filter_map(|(key, versions)| {
+            let sector_map = versions
+                .iter()
+                .rev()
+                .find_map(|sector_files| decode_sector(&key, sector_files))?;
+            Some((key, sector_map))
+        })
+        .collect()
 }
 
 pub fn parse_locale_files(entries: &CombinedEntries) -> HashMap<String, HashMap<String, String>> {
@@ -618,7 +618,12 @@ fn read_tobj_paths(
     }
 }
 
-pub fn parse_icon_mat_files(entries: &CombinedEntries) -> HashMap<String, Vec<u8>> {
+struct IconSources {
+    tobj_paths: HashMap<String, String>,
+    sdf_aux: HashMap<String, Vec<Vec<f64>>>,
+}
+
+fn find_icons(entries: &CombinedEntries) -> IconSources {
     let mut tobj_paths: HashMap<String, String> = HashMap::default();
     let mut sdf_aux: HashMap<String, Vec<Vec<f64>>> = HashMap::default();
     if let Some(dir) = entries.get_directory("material/ui/map/road") {
@@ -673,33 +678,58 @@ pub fn parse_icon_mat_files(entries: &CombinedEntries) -> HashMap<String, Vec<u8
     }
     eprintln!("tobj_paths collected: {}", tobj_paths.len());
 
-    let mut pngs: HashMap<String, Vec<u8>> = HashMap::default();
-    for (key, tobj_path) in tobj_paths {
-        let Some(tobj) = entries
-            .get_file(&tobj_path)
-            .or_else(|| entries.get_file(&tobj_path.replace(".tobj", ".dds")))
-        else {
-            eprintln!("could not find {}", tobj_path);
-            continue;
-        };
-        match tobj.read() {
-            Ok(buf) => match parse_dds(&buf, sdf_aux.get(&key)) {
-                Some(dds) => {
-                    pngs.insert(key, dds);
-                }
-                None => {
-                    eprintln!("error parsing {}", tobj_path);
-                }
-            },
-            Err(e) => {
-                eprintln!("error reading {}: {}", tobj_path, e);
+    IconSources {
+        tobj_paths,
+        sdf_aux,
+    }
+}
+
+fn decode_icon(entries: &CombinedEntries, sources: &IconSources, name: &str) -> Option<Vec<u8>> {
+    let tobj_path = sources.tobj_paths.get(name)?;
+    let Some(tobj) = entries
+        .get_file(tobj_path)
+        .or_else(|| entries.get_file(&tobj_path.replace(".tobj", ".dds")))
+    else {
+        eprintln!("could not find {}", tobj_path);
+        return None;
+    };
+    match tobj.read() {
+        Ok(buf) => {
+            let png = parse_dds(&buf, sources.sdf_aux.get(name));
+            if png.is_none() {
+                eprintln!("error parsing {}", tobj_path);
             }
+            png
+        }
+        Err(e) => {
+            eprintln!("error reading {}: {}", tobj_path, e);
+            None
         }
     }
-    if !pngs.is_empty() {
-        eprintln!("parsed {} icons", pngs.len());
-    }
-    pngs
+}
+
+/// Decodes each icon from the last layer that has a readable version of it.
+fn parse_icons(layers: &[CombinedEntries]) -> HashMap<String, Vec<u8>> {
+    let sources: Vec<IconSources> = layers.iter().map(find_icons).collect();
+    let mut seen: HashSet<&String> = HashSet::default();
+    let names: Vec<&String> = sources
+        .iter()
+        .flat_map(|layer| layer.tobj_paths.keys())
+        .filter(|name| seen.insert(name))
+        .collect();
+    let pngs: Vec<(String, Vec<u8>)> = names
+        .into_par_iter()
+        .filter_map(|name| {
+            let png = layers
+                .iter()
+                .zip(&sources)
+                .rev()
+                .find_map(|(entries, sources)| decode_icon(entries, sources, name))?;
+            Some((name.clone(), png))
+        })
+        .collect();
+    eprintln!("parsed {} icons", pngs.len());
+    pngs.into_iter().collect()
 }
 
 fn add_ref(v: &mut Vec<u64>, seen: &mut HashSet<u64>, uid: u64) {
@@ -961,25 +991,22 @@ fn to_def_data(
 
 fn post_process(
     mut def_data: DefData,
-    mut sectors: HashMap<String, SectorMap>,
+    mut sectors: BTreeMap<String, SectorMap>,
     icons: &HashMap<String, Vec<u8>>,
     l10n: &HashMap<String, String>,
 ) -> MapFilesResult {
     eprintln!("building node and item LUTs...");
-    let mut sector_keys: Vec<String> = sectors.keys().cloned().collect();
-    sector_keys.sort();
     let mut nodes_by_uid =
         NodeTable::with_capacity(sectors.values().map(|sector| sector.nodes.len()).sum());
     let mut items_by_uid: Vec<(u64, &Item)> =
         Vec::with_capacity(sectors.values().map(|sector| sector.items.len()).sum());
-    for key in &sector_keys {
-        let sector = sectors.get_mut(key).expect("key comes from this map");
+    for sector in sectors.values_mut() {
         for node in std::mem::take(&mut sector.nodes) {
             nodes_by_uid.insert(node);
         }
     }
-    for key in &sector_keys {
-        items_by_uid.extend(sectors[key].items.iter().map(|item| (item.uid(), item)));
+    for sector in sectors.values() {
+        items_by_uid.extend(sector.items.iter().map(|item| (item.uid(), item)));
     }
     sort_by_uid_keep_last(&mut items_by_uid, |(uid, _)| *uid);
     eprintln!("built {} node LUT entries", nodes_by_uid.nodes.len());
@@ -1626,7 +1653,6 @@ fn post_process(
     // Flag roads as possibly having terrain splitting them.
     let sector_items: Vec<Vec<Item>> = sectors.into_values().map(|sector| sector.items).collect();
     let per_sector: Vec<(Vec<Road>, Vec<Divider>, usize)> = {
-        use rayon::prelude::*;
         sector_items
             .into_par_iter()
             .map(|items| {
@@ -1854,7 +1880,156 @@ impl Default for Poi {
 
 #[cfg(test)]
 mod tests {
-    use super::{sort_by_uid_keep_last, SegmentGrid, SPLIT_THRESHOLD};
+    use super::{parse_icons, parse_sectors, sort_by_uid_keep_last, SegmentGrid, SPLIT_THRESHOLD};
+    use crate::archive::{CombinedEntries, DirectoryEntry, Entries, FileEntry};
+    use crate::details::DetailBody;
+    use crate::ffi::city64;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    struct CountedFile {
+        data: Vec<u8>,
+        reads: AtomicUsize,
+    }
+
+    impl FileEntry for CountedFile {
+        fn read(&self) -> Result<Vec<u8>, String> {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            Ok(self.data.clone())
+        }
+    }
+
+    fn layer(
+        directory: &str,
+        files: &[(&str, Vec<u8>)],
+    ) -> (CombinedEntries, Vec<Arc<CountedFile>>) {
+        let mut entries = Entries::new(0);
+        let hash = city64(directory, 0);
+        entries.directories.insert(
+            hash,
+            DirectoryEntry {
+                hash,
+                files: files.iter().map(|(name, _)| name.to_string()).collect(),
+                subdirectories: vec![],
+            },
+        );
+        let mut counted_files = Vec::new();
+        for (name, data) in files {
+            let file = Arc::new(CountedFile {
+                data: data.clone(),
+                reads: AtomicUsize::new(0),
+            });
+            entries
+                .files
+                .insert(city64(&format!("{directory}/{name}"), 0), file.clone());
+            counted_files.push(file);
+        }
+        (CombinedEntries::new(vec![Arc::new(entries)]), counted_files)
+    }
+
+    fn sector_with_bus_stop(uid: u64) -> Vec<u8> {
+        let mut data = 907u32.to_le_bytes().to_vec();
+        data.extend([0; 12]); // gameId, padding
+        data.extend(1u32.to_le_bytes()); // item count
+        data.extend(37u32.to_le_bytes());
+        data.extend(uid.to_le_bytes());
+        data.extend([0; 45]); // bounds, flags, view distance
+        data.extend([0; 24]); // bus stop
+        data.extend([0; 8]); // node count, visible area count
+        data
+    }
+
+    #[test]
+    fn mod_sectors_replace_earlier_layers_without_reading_them() {
+        let (game, game_files) = layer(
+            "map/europe",
+            &[
+                ("sec+0001+0001.base", sector_with_bus_stop(1)),
+                ("sec+0002-0002.base", sector_with_bus_stop(2)),
+                ("sec+0003+0003.base", sector_with_bus_stop(3)),
+            ],
+        );
+        let (first_mod, first_mod_files) = layer(
+            "map/europe",
+            &[("sec+0001+0001.base", sector_with_bus_stop(10))],
+        );
+        let (second_mod, _) = layer(
+            "map/europe",
+            &[
+                ("sec+0001+0001.aux", sector_with_bus_stop(100)),
+                ("sec+0002-0002.base", b"broken".to_vec()),
+            ],
+        );
+
+        let sectors = parse_sectors(&[game, first_mod, second_mod], "eut2");
+
+        let stops: Vec<(&str, u64, i32, i32)> = sectors
+            .iter()
+            .flat_map(|(key, sector)| sector.detail.iter().map(move |record| (key, record)))
+            .map(|(key, record)| {
+                assert!(matches!(record.body, DetailBody::BusStop(_)));
+                (key.as_str(), record.uid.0, record.sector_x, record.sector_y)
+            })
+            .collect();
+        assert_eq!(
+            stops,
+            [
+                ("sec+0001+0001", 100, 1, 1),
+                ("sec+0002-0002", 2, 2, -2),
+                ("sec+0003+0003", 3, 3, 3),
+            ]
+        );
+        assert_eq!(game_files[0].reads.load(Ordering::Relaxed), 0);
+        assert_eq!(first_mod_files[0].reads.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn mod_icon_that_cannot_be_decoded_keeps_the_earlier_one() {
+        let material = |texture: &str| {
+            format!("effect : \"ui.rfx\" {{\n texture : \"texture\" {{\n source : \"{texture}\"\n }}\n}}\n")
+                .into_bytes()
+        };
+        let texture = |blue: u8| {
+            let mut dds = vec![0u8; 128];
+            dds[..4].copy_from_slice(b"DDS ");
+            dds[4..8].copy_from_slice(&124u32.to_le_bytes());
+            dds[12..16].copy_from_slice(&1u32.to_le_bytes());
+            dds[16..20].copy_from_slice(&1u32.to_le_bytes());
+            dds[80..84].copy_from_slice(&0x41u32.to_le_bytes());
+            dds.extend([blue, 0, 0, 255]);
+            dds
+        };
+        let directory = "material/ui/company/small";
+        let (game, game_files) = layer(
+            directory,
+            &[
+                ("kept.mat", material("kept.tobj")),
+                ("kept.tobj", texture(1)),
+                ("replaced.mat", material("replaced.tobj")),
+                ("replaced.tobj", texture(2)),
+            ],
+        );
+        let (mod_layer, _) = layer(
+            directory,
+            &[
+                ("kept.mat", material("kept.tobj")),
+                ("kept.tobj", b"broken".to_vec()),
+                ("replaced.mat", material("replaced.tobj")),
+                ("replaced.tobj", texture(3)),
+            ],
+        );
+        let game_only = parse_icons(std::slice::from_ref(&game));
+        let mod_only = parse_icons(std::slice::from_ref(&mod_layer));
+        assert_eq!((game_only.len(), mod_only.len()), (2, 1));
+        let reads_before = game_files[3].reads.load(Ordering::Relaxed);
+
+        let icons = parse_icons(&[game, mod_layer]);
+
+        assert_eq!(icons["kept"], game_only["kept"]);
+        assert_eq!(icons["replaced"], mod_only["replaced"]);
+        assert_ne!(icons["replaced"], game_only["replaced"]);
+        assert_eq!(game_files[3].reads.load(Ordering::Relaxed), reads_before);
+    }
 
     fn naive_matches(segments: &[[f64; 4]], r: [f64; 4]) -> bool {
         let dist_sq_sqrt = |ax: f64, ay: f64, bx: f64, by: f64| {

@@ -200,19 +200,11 @@ fn main() {
     }
 
     let start_time = std::time::Instant::now();
-    let mut last_time = start_time;
-    let mut print_time = |name: &str| {
-        if args.timing {
-            let now = std::time::Instant::now();
-            eprintln!("{} took {:?}", name, now.duration_since(last_time));
-            last_time = now;
-        }
-    };
 
     match map_files::parse_map_files(&game_files, &mod_files, args.only_defs, args.timing) {
         Ok(result) => {
             // Skipped sectors would leave holes in a map that otherwise looks complete.
-            let seen = sector::FIRST_SECTOR_VERSION.load(std::sync::atomic::Ordering::Relaxed);
+            let seen = sector::NEWEST_SECTOR_VERSION.load(std::sync::atomic::Ordering::Relaxed);
             let skipped = sector::SKIPPED_NEWER_SECTORS.load(std::sync::atomic::Ordering::Relaxed);
             if seen != 0 {
                 eprintln!("sector format version: {}", seen);
@@ -240,6 +232,7 @@ fn main() {
                 return;
             }
 
+            let write_start = std::time::Instant::now();
             fs::create_dir_all(&args.output_dir).expect("Failed to create output directory");
 
             let map_name = &result.map_name;
@@ -430,7 +423,7 @@ fn main() {
             let contract = serde_json::json!({
                 "contract": "scs-raw-facts",
                 "version": RAW_FACTS_VERSION,
-                "sectorFormat": sector::FIRST_SECTOR_VERSION.load(std::sync::atomic::Ordering::Relaxed),
+                "sectorFormat": sector::NEWEST_SECTOR_VERSION.load(std::sync::atomic::Ordering::Relaxed),
                 "files": {
                     "prefabDescriptions": {
                         "nodes[]": ["inputLaneSlots", "outputLaneSlots"],
@@ -471,9 +464,8 @@ fn main() {
             )
             .expect("Failed to write output files");
 
-            print_time("JSON write");
-
             if args.timing {
+                eprintln!("JSON write took {:?}", write_start.elapsed());
                 eprintln!("Total time: {:?}", start_time.elapsed());
                 if let Ok(status) = fs::read_to_string("/proc/self/status") {
                     for line in status.lines() {
