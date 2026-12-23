@@ -1762,8 +1762,8 @@ fn decode_sector_struct(b: &mut Buf) -> Result<(Vec<RawItem>, Vec<RawNode>), Str
 /// https://github.com/sk-zk/map-docs/wiki/Map-format-version
 pub const SUPPORTED_SECTOR_VERSION: u32 = 907;
 
-/// First sector version seen in this run (0 = none seen yet).
-pub static FIRST_SECTOR_VERSION: AtomicU32 = AtomicU32::new(0);
+/// Newest sector version seen in this run (0 = none seen yet).
+pub static NEWEST_SECTOR_VERSION: AtomicU32 = AtomicU32::new(0);
 /// Number of sectors skipped because they were newer than SUPPORTED_SECTOR_VERSION.
 pub static SKIPPED_NEWER_SECTORS: AtomicUsize = AtomicUsize::new(0);
 /// The newest unsupported version seen (for the error message).
@@ -1779,7 +1779,7 @@ pub fn parse_sector(buffer: &[u8]) -> Result<Option<SectorItems>, String> {
     // newer format: doing so used to drop sectors without any error, which
     // produces a plausible-looking but truncated map. `main` aborts if
     // SKIPPED_NEWER_SECTORS is non-zero.
-    let _ = FIRST_SECTOR_VERSION.compare_exchange(0, version, Ordering::Relaxed, Ordering::Relaxed);
+    NEWEST_SECTOR_VERSION.fetch_max(version, Ordering::Relaxed);
     if version > SUPPORTED_SECTOR_VERSION {
         SKIPPED_NEWER_SECTORS.fetch_add(1, Ordering::Relaxed);
         NEWEST_UNSUPPORTED_VERSION.fetch_max(version, Ordering::Relaxed);
