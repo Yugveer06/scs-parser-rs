@@ -63,4 +63,6 @@ jobs:
       - run: |
           mkdir out && find dist -type f -exec mv {} out/ \;
           cd out && sha256sum * > SHA256SUMS
-          gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes ./*
+          gh api "repos/$GH_REPO/releases/generate-notes" -f tag_name="$GITHUB_REF_NAME" --jq .body > ../notes.md
+          sed -i -E "/^\* Release [0-9.]+ by /d; s/ by @$GITHUB_REPOSITORY_OWNER in / in /" ../notes.md
+          gh release create "$GITHUB_REF_NAME" --verify-tag --notes-file ../notes.md ./*
