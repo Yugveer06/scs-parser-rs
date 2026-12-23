@@ -1,7 +1,12 @@
+use crate::details::{
+    BusStopDetail, DetailBody, DetailRecord, FacilityDetail, GarageDetail, GateDetail,
+    PrefabDetail, RoadDetail, SignAttribute, SignAttributeValue, SignBoardOverride, SignDetail,
+    SignTemplateItem, TrafficRuleDetail, TunnelDetail,
+};
 use crate::formats::token_to_string;
 use crate::types::{
     Building, Checkpoint, CityArea, CompanyItem, Curve, CurveSubcurve, Cutscene, FerryItem, Item,
-    MapArea, MapOverlayInternal, Model, Node, Prefab, Railing, Road, Scale, Sign, Terrain,
+    MapArea, MapOverlayInternal, Model, Node, Prefab, Railing, Road, Scale, Sign, Terrain, Token,
     TrajectoryItem, Trigger, Uid,
 };
 use std::f64::consts::PI;
@@ -14,14 +19,15 @@ use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 pub struct SectorItems {
     pub items: Vec<Item>,
     pub nodes: Vec<Node>,
-    pub detail: Vec<(&'static str, serde_json::Value)>,
+    pub detail: Vec<DetailRecord>,
 }
 
 struct Buf<'a> {
     data: &'a [u8],
     pos: usize,
     surface_probe: Option<Vec<SurfaceProbe>>,
-    detail: Option<(&'static str, serde_json::Value)>,
+    detail: Option<DetailBody>,
+    details: Vec<DetailRecord>,
 }
 
 impl<'a> Buf<'a> {
@@ -31,6 +37,7 @@ impl<'a> Buf<'a> {
             pos: 0,
             surface_probe: None,
             detail: None,
+            details: Vec::new(),
         }
     }
 
@@ -103,6 +110,14 @@ impl<'a> Buf<'a> {
         Ok(token_to_string(self.u64()?))
     }
 
+    fn token(&mut self) -> Result<Token, String> {
+        self.u64().map(Token)
+    }
+
+    fn uid(&mut self) -> Result<Uid, String> {
+        self.u64().map(Uid)
+    }
+
     // length-prefixed (u64) string
     fn uint64_string(&mut self) -> Result<String, String> {
         let len = self.u64()?;
@@ -145,7 +160,6 @@ const CENTER_KERB_A: &str = "0i03a";
 const CENTER_KERB_B: &str = "0i03b";
 
 struct RawItem {
-    detail: Option<(&'static str, serde_json::Value)>,
     uid: u64,
     kdop_min: [f32; 5],
     kdop_max: [f32; 5],
@@ -368,25 +382,25 @@ fn decode_road_body(
     let flags1 = b.u8()?;
     let dlc_guard = b.u8()?;
     let flags2 = b.u16()?;
-    let road_look = b.token64()?;
+    let road_look = b.token()?;
     let (right_lanes_variant, left_lanes_variant) = if version_format() > 893 {
-        (b.token64()?, b.token64()?)
+        (b.token()?, b.token()?)
     } else {
-        (String::new(), String::new())
+        (Token(0), Token(0))
     };
-    let right_template_variant = b.token64()?;
-    let left_template_variant = b.token64()?;
-    let right_edge_right = b.token64()?;
-    let right_edge_left = b.token64()?;
-    let left_edge_right = b.token64()?;
-    let left_edge_left = b.token64()?;
-    let right_profile = b.token64()?;
+    let right_template_variant = b.token()?;
+    let left_template_variant = b.token()?;
+    let right_edge_right = b.token()?;
+    let right_edge_left = b.token()?;
+    let left_edge_right = b.token()?;
+    let left_edge_left = b.token()?;
+    let right_profile = b.token()?;
     let right_profile_coef = b.f32()?;
-    let left_profile = b.token64()?;
+    let left_profile = b.token()?;
     let left_profile_coef = b.f32()?;
-    let right_template_look = b.token64()?;
-    let left_template_look = b.token64()?;
-    let material = b.token64()?;
+    let right_template_look = b.token()?;
+    let left_template_look = b.token()?;
+    let material = b.token()?;
     let mut railings: [Railing; 3] = [
         Railing {
             right_railing: String::new(),
@@ -426,35 +440,35 @@ fn decode_road_body(
     let start_node_uid = b.u64()?;
     let end_node_uid = b.u64()?;
     let length = b.f32()?;
-    b.detail = Some((
-        "roadDetails",
-        serde_json::json!({
-            "flags1": flags1, "flags2": flags2, "material": material,
-            "startNodeUid": Uid(start_node_uid), "endNodeUid": Uid(end_node_uid),
-            "roadLook": road_look,
-            "dlcGuard": dlc_guard,
-            "length": length,
-            "rightLanesVariant": right_lanes_variant,
-            "leftLanesVariant": left_lanes_variant,
-            "rightTemplateVariant": right_template_variant,
-            "leftTemplateVariant": left_template_variant,
-            "rightEdgeRight": right_edge_right,
-            "rightEdgeLeft": right_edge_left,
-            "leftEdgeRight": left_edge_right,
-            "leftEdgeLeft": left_edge_left,
-            "rightProfile": right_profile,
-            "rightProfileCoef": right_profile_coef,
-            "leftProfile": left_profile,
-            "leftProfileCoef": left_profile_coef,
-            "rightTemplateLook": right_template_look,
-            "leftTemplateLook": left_template_look,
-            "rightRoadHeight": right_road_height,
-            "leftRoadHeight": left_road_height,
-        }),
-    ));
+    b.detail = Some(DetailBody::Road(RoadDetail {
+        flags1,
+        flags2,
+        material,
+        start_node_uid: Uid(start_node_uid),
+        end_node_uid: Uid(end_node_uid),
+        road_look,
+        dlc_guard,
+        length,
+        right_lanes_variant,
+        left_lanes_variant,
+        right_template_variant,
+        left_template_variant,
+        right_edge_right,
+        right_edge_left,
+        left_edge_right,
+        left_edge_left,
+        right_profile,
+        right_profile_coef,
+        left_profile,
+        left_profile_coef,
+        right_template_look,
+        left_template_look,
+        right_road_height,
+        left_road_height,
+    }));
     Ok((
         dlc_guard,
-        road_look,
+        token_to_string(road_look.0),
         start_node_uid,
         end_node_uid,
         length,
@@ -464,35 +478,30 @@ fn decode_road_body(
 }
 
 fn decode_prefab_body(b: &mut Buf) -> Result<(String, Vec<u64>, u16), String> {
-    let model = b.token64()?;
-    let variant = b.token64()?;
-    let parts = b.array_count(|b| b.token64())?;
+    let model = b.token()?;
+    let variant = b.token()?;
+    let parts = b.array_count(|b| b.token())?;
     let node_uids = b.array_count(|b| b.u64())?;
-    let connected_item_uids = b.array_count(|b| b.u64())?;
-    let ferry_link = b.u64()?;
+    let connected_item_uids = b.array_count(|b| b.uid())?;
+    let ferry_link = b.uid()?;
     let origin_index = b.u16()?;
     let mut node_terrain = Vec::with_capacity(node_uids.len());
     for _ in 0..node_uids.len() {
-        let terrain_material = b.token64()?;
-        let terrain_coef = b.f32()?;
-        node_terrain.push(serde_json::json!([terrain_material, terrain_coef]));
+        node_terrain.push((b.token()?, b.f32()?));
     }
-    let semaphore_profile = b.token64()?;
-    b.detail = Some((
-        "prefabDetails",
-        serde_json::json!({
-            "semaphoreProfile": semaphore_profile,
-            "model": model,
-            "variant": variant,
-            "parts": parts,
-            "nodeUids": node_uids.iter().copied().map(Uid).collect::<Vec<_>>(),
-            "connectedItemUids": connected_item_uids.into_iter().map(Uid).collect::<Vec<_>>(),
-            "ferryLink": Uid(ferry_link),
-            "originIndex": origin_index,
-            "nodeTerrain": node_terrain,
-        }),
-    ));
-    Ok((model, node_uids, origin_index))
+    let semaphore_profile = b.token()?;
+    b.detail = Some(DetailBody::Prefab(PrefabDetail {
+        semaphore_profile,
+        model,
+        variant,
+        parts,
+        node_uids: node_uids.iter().copied().map(Uid).collect(),
+        connected_item_uids,
+        ferry_link,
+        origin_index,
+        node_terrain,
+    }));
+    Ok((token_to_string(model.0), node_uids, origin_index))
 }
 
 fn decode_model_body(b: &mut Buf) -> Result<(String, u64, [f32; 3]), String> {
@@ -539,13 +548,11 @@ fn decode_company_body(b: &mut Buf) -> Result<(String, String, u64, u64), String
 }
 
 fn decode_service_body(b: &mut Buf) -> Result<(), String> {
-    let node = b.u64()?;
-    let prefab = b.u64()?;
-    let children = b.array_count(|b| b.u64())?;
-    b.detail = Some((
-        "services",
-        serde_json::json!({"nodeUid": Uid(node), "prefabUid": Uid(prefab), "childItemUids": children.into_iter().map(Uid).collect::<Vec<_>>()}),
-    ));
+    b.detail = Some(DetailBody::Service(FacilityDetail {
+        node_uid: b.uid()?,
+        prefab_uid: b.uid()?,
+        child_item_uids: b.array_count(|b| b.uid())?,
+    }));
     Ok(())
 }
 
@@ -571,15 +578,16 @@ fn decode_mover_body(b: &mut Buf) -> Result<(), String> {
 fn decode_noweather_body(b: &mut Buf) -> Result<(), String> {
     let width = b.f32()?;
     let height = b.f32()?;
-    let fog = b.i32()?;
+    let fog_mask_preset_id = b.i32()?;
     if version_format() > 900 {
         b.skip(16)?;
     }
-    let node = b.u64()?;
-    b.detail = Some((
-        "tunnels",
-        serde_json::json!({"width": width, "height": height, "fogMaskPresetId": fog, "nodeUid": Uid(node)}),
-    ));
+    b.detail = Some(DetailBody::Tunnel(TunnelDetail {
+        width,
+        height,
+        fog_mask_preset_id,
+        node_uid: b.uid()?,
+    }));
     Ok(())
 }
 
@@ -615,15 +623,13 @@ fn decode_ferry_body(b: &mut Buf) -> Result<(String, u64, u64), String> {
 }
 
 fn decode_garage_body(b: &mut Buf) -> Result<(), String> {
-    let city = b.token64()?;
-    let kind = b.u32()?;
-    let node = b.u64()?;
-    let prefab = b.u64()?;
-    let children = b.array_count(|b| b.u64())?;
-    b.detail = Some((
-        "garages",
-        serde_json::json!({"cityName": city, "garageType": kind, "nodeUid": Uid(node), "prefabUid": Uid(prefab), "childItemUids": children.into_iter().map(Uid).collect::<Vec<_>>()}),
-    ));
+    b.detail = Some(DetailBody::Garage(GarageDetail {
+        city_name: b.token()?,
+        garage_type: b.u32()?,
+        node_uid: b.uid()?,
+        prefab_uid: b.uid()?,
+        child_item_uids: b.array_count(|b| b.uid())?,
+    }));
     Ok(())
 }
 
@@ -660,26 +666,23 @@ fn decode_trigger_body(b: &mut Buf) -> Result<(Vec<(String, Vec<String>)>, Vec<u
 }
 
 fn decode_fuel_pump_body(b: &mut Buf) -> Result<(), String> {
-    let node = b.u64()?;
-    let prefab = b.u64()?;
-    let children = b.array_count(|b| b.u64())?;
-    b.detail = Some((
-        "fuelPumps",
-        serde_json::json!({"nodeUid": Uid(node), "prefabUid": Uid(prefab), "childItemUids": children.into_iter().map(Uid).collect::<Vec<_>>()}),
-    ));
+    b.detail = Some(DetailBody::FuelPump(FacilityDetail {
+        node_uid: b.uid()?,
+        prefab_uid: b.uid()?,
+        child_item_uids: b.array_count(|b| b.uid())?,
+    }));
     Ok(())
 }
 
 fn decode_sign_body(b: &mut Buf) -> Result<(String, u64, Vec<String>), String> {
-    use serde_json::json;
-    let token = b.token64()?;
+    let token = b.token()?;
     let node_uid = b.u64()?;
-    let look = b.token64()?;
-    let variant = b.token64()?;
+    let look = b.token()?;
+    let variant = b.token()?;
     let boards_count = b.u8()?;
     let mut boards = Vec::with_capacity(boards_count as usize);
     for _ in 0..boards_count {
-        boards.push(json!([b.token64()?, b.token64()?, b.token64()?]));
+        boards.push([b.token()?, b.token()?, b.token()?]);
     }
     let override_template = b.uint64_string()?;
     let mut text_items: Vec<String> = Vec::new();
@@ -688,76 +691,85 @@ fn decode_sign_body(b: &mut Buf) -> Result<(String, u64, Vec<String>), String> {
     if !override_template.is_empty() {
         if version_format() >= 903 {
             override_boards = b.array_count(|b| {
-                let area_name = b.token64()?;
+                let area_name = b.token()?;
                 let flags = b.u8()?;
-                let offset = if (flags & 0x01) != 0 { Some([b.i8()?, b.i8()?]) } else { None };
-                let template = if (flags & 0x02) != 0 { Some(b.token64()?) } else { None };
-                Ok(json!({"areaName": area_name, "flags": flags, "offset": offset, "template": template}))
+                let offset = if (flags & 0x01) != 0 {
+                    Some([b.i8()?, b.i8()?])
+                } else {
+                    None
+                };
+                let template = if (flags & 0x02) != 0 {
+                    Some(b.token()?)
+                } else {
+                    None
+                };
+                Ok(SignBoardOverride {
+                    area_name,
+                    flags,
+                    offset,
+                    template,
+                })
             })?;
         }
         items = b.array_count(|b| {
             let id = b.u32()?;
-            let area_name = b.token64()?;
+            let area_name = b.token()?;
             let attributes = b.array_count(|b| {
-                let version = b.u16()?;
+                let value_type = b.u16()?;
                 let index = b.u32()?;
-                let value = match version {
-                    0 => serde_json::Value::Null,
-                    1 => json!(b.i8()?),
-                    2 => json!(b.i32()?),
-                    3 => json!(b.u32()?),
-                    4 => json!(b.f32()?),
+                let value = match value_type {
+                    1 => SignAttributeValue::I8(b.i8()?),
+                    2 => SignAttributeValue::I32(b.i32()?),
+                    3 => SignAttributeValue::U32(b.u32()?),
+                    4 => SignAttributeValue::F32(b.f32()?),
                     5 => {
-                        let s = b.uint64_string()?;
-                        if !s.is_empty() {
-                            text_items.push(s.clone());
+                        let text = b.uint64_string()?;
+                        if !text.is_empty() {
+                            text_items.push(text.clone());
                         }
-                        json!(s)
+                        SignAttributeValue::Text(text)
                     }
-                    6 => json!(Uid(b.u64()?)),
-                    _ => serde_json::Value::Null,
+                    6 => SignAttributeValue::Uid(b.uid()?),
+                    _ => SignAttributeValue::None,
                 };
-                Ok(json!([version, index, value]))
+                Ok(SignAttribute(value_type, index, value))
             })?;
-            Ok(json!({"id": id, "areaName": area_name, "attributes": attributes}))
+            Ok(SignTemplateItem {
+                id,
+                area_name,
+                attributes,
+            })
         })?;
     }
-    b.detail = Some((
-        "signDetails",
-        json!({
-            "token": token,
-            "nodeUid": Uid(node_uid),
-            "look": look,
-            "variant": variant,
-            "boards": boards,
-            "overrideTemplate": override_template,
-            "overrideBoards": override_boards,
-            "items": items,
-        }),
-    ));
-    Ok((token, node_uid, text_items))
+    b.detail = Some(DetailBody::Sign(SignDetail {
+        token,
+        node_uid: Uid(node_uid),
+        look,
+        variant,
+        boards,
+        override_template,
+        override_boards,
+        items,
+    }));
+    Ok((token_to_string(token.0), node_uid, text_items))
 }
 
 fn decode_bus_stop_body(b: &mut Buf) -> Result<(), String> {
-    let city = b.token64()?;
-    let prefab = b.u64()?;
-    let node = b.u64()?;
-    b.detail = Some((
-        "busStops",
-        serde_json::json!({"cityName": city, "prefabUid": Uid(prefab), "nodeUid": Uid(node)}),
-    ));
+    b.detail = Some(DetailBody::BusStop(BusStopDetail {
+        city_name: b.token()?,
+        prefab_uid: b.uid()?,
+        node_uid: b.uid()?,
+    }));
     Ok(())
 }
 
 fn decode_traffic_rule_body(b: &mut Buf) -> Result<(), String> {
-    let tags = b.array_count(|b| b.token64())?;
-    let nodes = b.array_count(|b| b.u64())?;
-    let rule = b.token64()?;
-    let range = b.f32()?;
-    b.detail = Some((
-        "trafficRules",
-        serde_json::json!({"tags": tags, "nodeUids": nodes.into_iter().map(Uid).collect::<Vec<_>>(), "ruleId": rule, "range": range}),
-    ));
+    b.detail = Some(DetailBody::TrafficRule(TrafficRuleDetail {
+        tags: b.array_count(|b| b.token())?,
+        node_uids: b.array_count(|b| b.uid())?,
+        rule_id: b.token()?,
+        range: b.f32()?,
+    }));
     Ok(())
 }
 
@@ -952,16 +964,13 @@ fn decode_visibility_area_body(b: &mut Buf) -> Result<(), String> {
 }
 
 fn decode_gate_body(b: &mut Buf) -> Result<(), String> {
-    let model = b.token64()?;
-    let nodes = b.array_count(|b| b.u64())?;
+    let model = b.token()?;
+    let node_uids = b.array_count(|b| b.uid())?;
     for _ in 0..2 {
         b.uint64_string()?; // triggerUnitName
         b.i32()?; // triggerNodeIndex
     }
-    b.detail = Some((
-        "gates",
-        serde_json::json!({"model": model, "nodeUids": nodes.into_iter().map(Uid).collect::<Vec<_>>()}),
-    ));
+    b.detail = Some(DetailBody::Gate(GateDetail { model, node_uids }));
     Ok(())
 }
 
@@ -1031,14 +1040,27 @@ fn decode_simple_item(b: &mut Buf) -> Result<RawItem, String> {
             });
         }
     }
-    Ok(RawItem {
-        detail: b.detail.take(),
+    let item = RawItem {
         uid,
         kdop_min,
         kdop_max,
         flags,
         body,
-    })
+    };
+    if let Some(body) = b.detail.take() {
+        let (x, y) = to_base_x_y(&item);
+        b.details.push(DetailRecord {
+            body,
+            uid: Uid(uid),
+            item_flags: flags,
+            x,
+            y,
+            bounds: [kdop_min[0], kdop_min[2], kdop_max[0], kdop_max[2]],
+            sector_x: 0,
+            sector_y: 0,
+        });
+    }
+    Ok(item)
 }
 
 #[derive(serde::Serialize)]
@@ -1708,12 +1730,7 @@ fn to_node(raw: &RawNode) -> Node {
         y: raw.pos[2] as f64 / 256.0,
         z: raw.pos[1] as f64 / 256.0,
         rotation,
-        rotation_quat: [
-            raw.rot[0] as f64,
-            raw.rot[1] as f64,
-            raw.rot[2] as f64,
-            raw.rot[3] as f64,
-        ],
+        rotation_quat: raw.rot,
         forward_item_uid: Uid(raw.forward_item_uid),
         backward_item_uid: Uid(raw.backward_item_uid),
         forward_country_id: raw.forward_country_id,
@@ -1812,28 +1829,9 @@ pub fn parse_sector(buffer: &[u8]) -> Result<Option<SectorItems>, String> {
         }
     }
 
-    let mut detail = Vec::new();
-    let mut pending: Vec<_> = raw_items.iter().collect();
-    while let Some(raw) = pending.pop() {
-        if let Some((kind, value)) = &raw.detail {
-            let (x, y) = to_base_x_y(raw);
-            let mut value = value.clone();
-            value["uid"] = serde_json::json!(Uid(raw.uid));
-            value["itemFlags"] = serde_json::json!(raw.flags);
-            value["x"] = serde_json::json!(x);
-            value["y"] = serde_json::json!(y);
-            value["bounds"] = serde_json::json!([
-                raw.kdop_min[0],
-                raw.kdop_min[2],
-                raw.kdop_max[0],
-                raw.kdop_max[2]
-            ]);
-            detail.push((*kind, value));
-        }
-        if let RawBody::Compound { child_items, .. } = &raw.body {
-            pending.extend(child_items);
-        }
-    }
+    // The first of several records with one uid is kept, and it has to be the last one decoded.
+    let mut detail = b.details;
+    detail.reverse();
     Ok(Some(SectorItems {
         items,
         nodes,
@@ -1924,21 +1922,100 @@ mod tests {
         }
     }
 
-    fn sector_with_one_walker(version: u32) -> Vec<u8> {
+    #[test]
+    fn detail_records_keep_their_json_layout() {
+        let mut body = 11u64.to_le_bytes().to_vec(); // token "a"
+        body.extend(0x2au64.to_le_bytes()); // node uid
+        body.extend(words(4)); // look, variant
+        body.push(1);
+        body.extend([12u64, 0, 13].map(u64::to_le_bytes).concat());
+        body.extend(1u64.to_le_bytes());
+        body.push(b't');
+        body.extend(2u32.to_le_bytes()); // board overrides
+        body.extend(words(2));
+        body.extend([3, 0xff, 2]); // flags, offset
+        body.extend(14u64.to_le_bytes());
+        body.extend(words(2));
+        body.push(0);
+        body.extend(1u32.to_le_bytes()); // items
+        body.extend(5u32.to_le_bytes());
+        body.extend(15u64.to_le_bytes());
+        body.extend(6u32.to_le_bytes()); // attributes
+        for (value_type, value) in [
+            (0u16, vec![]),
+            (1, vec![0xfe]),
+            (2, (-3i32).to_le_bytes().to_vec()),
+            (4, 1.5f32.to_le_bytes().to_vec()),
+            (5, [&2u64.to_le_bytes()[..], b"hi"].concat()),
+            (6, 0xabu64.to_le_bytes().to_vec()),
+        ] {
+            body.extend(value_type.to_le_bytes());
+            body.extend(words(1));
+            body.extend(value);
+        }
+
+        let mut item = 36u32.to_le_bytes().to_vec();
+        item.extend(0xffu64.to_le_bytes());
+        for bound in [1f32, 0.0, 2.0, 0.0, 0.0, 3.0, 0.0, 6.0, 0.0, 0.0] {
+            item.extend(bound.to_le_bytes());
+        }
+        item.extend(9u32.to_le_bytes());
+        item.push(0);
+        item.extend(body);
+
+        set_version_format(907);
+        let mut b = Buf::new(&item);
+        decode_simple_item(&mut b).expect("sign");
+        assert_eq!(b.pos, item.len());
+        assert_eq!(
+            serde_json::to_string(&b.details).unwrap(),
+            concat!(
+                r#"[{"token":"a","nodeUid":"2a","look":"","variant":"","boards":[["b","","c"]],"#,
+                r#""overrideTemplate":"t","overrideBoards":["#,
+                r#"{"areaName":"","flags":3,"offset":[-1,2],"template":"d"},"#,
+                r#"{"areaName":"","flags":0,"offset":null,"template":null}],"#,
+                r#""items":[{"id":5,"areaName":"e","attributes":[[0,0,null],[1,0,-2],[2,0,-3],"#,
+                r#"[4,0,1.5],[5,0,"hi"],[6,0,"ab"]]}],"#,
+                r#""uid":"ff","itemFlags":9,"x":2.0,"y":4.0,"bounds":[1.0,2.0,3.0,6.0],"#,
+                r#""sectorX":0,"sectorY":0}]"#
+            )
+        );
+    }
+
+    fn sector_with_items(version: u32, items: &[(u32, u64, Vec<u8>)]) -> Vec<u8> {
         let mut data = version.to_le_bytes().to_vec();
         data.extend(words(3)); // gameId, padding
-        data.extend(1u32.to_le_bytes()); // item count
-        data.extend(28u32.to_le_bytes());
-        data.extend(words(13)); // uid, bounds, flags
-        data.push(0); // view distance
-        data.extend(words(9)); // walker body with empty lists
+        data.extend((items.len() as u32).to_le_bytes());
+        for (item_type, uid, body) in items {
+            data.extend(item_type.to_le_bytes());
+            data.extend(uid.to_le_bytes());
+            data.extend(words(11)); // bounds, flags
+            data.push(0); // view distance
+            data.extend(body);
+        }
         data.extend(words(2)); // node count, visible area count
         data
     }
 
     #[test]
+    fn last_decoded_detail_record_comes_first() {
+        let bus_stop = |city: u64| [city, 0, 0].map(u64::to_le_bytes).concat();
+        let data = sector_with_items(907, &[(37, 5, bus_stop(11)), (37, 5, bus_stop(12))]);
+        let sector = parse_sector(&data).unwrap().unwrap();
+        let cities: Vec<String> = sector
+            .detail
+            .iter()
+            .map(|record| match &record.body {
+                DetailBody::BusStop(stop) => token_to_string(stop.city_name.0),
+                _ => panic!("expected a bus stop"),
+            })
+            .collect();
+        assert_eq!(cities, ["b", "a"]);
+    }
+
+    #[test]
     fn sector_must_be_read_to_its_last_byte() {
-        let mut data = sector_with_one_walker(907);
+        let mut data = sector_with_items(907, &[(28, 0, words(9))]);
         let sector = parse_sector(&data)
             .expect("valid sector")
             .expect("supported version");

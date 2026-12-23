@@ -399,6 +399,33 @@ fn main() {
                 ));
             }
 
+            println!(
+                "writing {} entries to {map_name}-prefabDescriptions.json...",
+                result.prefab_descriptions.len()
+            );
+            json_jobs.push((
+                result.prefab_descriptions.len(),
+                Box::new(|| {
+                    write_json_array(
+                        &output_dir.join(format!("{map_name}-prefabDescriptions.json")),
+                        &result.prefab_descriptions,
+                    )
+                }),
+            ));
+            println!(
+                "writing {} entries to {map_name}-modelDescriptions.json...",
+                result.model_descriptions.len()
+            );
+            json_jobs.push((
+                result.model_descriptions.len(),
+                Box::new(|| {
+                    write_json_array(
+                        &output_dir.join(format!("{map_name}-modelDescriptions.json")),
+                        &result.model_descriptions,
+                    )
+                }),
+            ));
+
             // Lets a reader refuse output whose version or fields it does not know.
             let contract = serde_json::json!({
                 "contract": "scs-raw-facts",
