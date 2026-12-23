@@ -1,5 +1,6 @@
 pub mod archive;
 mod defs;
+pub mod details;
 mod ffi;
 mod formats;
 pub mod json_writer;

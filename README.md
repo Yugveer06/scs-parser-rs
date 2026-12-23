@@ -45,9 +45,9 @@ The game folder is the one that contains `base.scs`. `-m` loads every `.scs` and
 | `--dryRun` | Parse without writing files |
 | `--timing` | Print how long each step took |
 
-A full ETS2 or ATS parse with all DLCs writes about 1.5 GB, uses around 7 to 8 GB
-of memory, and takes about 45 seconds on a fast SSD with enough free memory
-(around 2 minutes with heavy map mods like ProMods, writing about 2.1 GB).
+A full ETS2 parse with all DLCs writes about 1.5 GB, uses around 3 to 4 GB of memory,
+and takes about 10 seconds on a fast SSD. With heavy map mods like ProMods it writes
+about 2.1 GB, uses around 5 GB, and takes about 25 seconds.
 
 `inspect_archive` lists the files in an archive or prints one of them:
 

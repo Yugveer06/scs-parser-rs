@@ -5,6 +5,43 @@ use serde::Serialize;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Uid(pub u64);
 
+impl Uid {
+    /// Sorts uids the way their hex text sorts, so `100` comes before `ff`.
+    pub fn hex_text_order(self) -> (u64, u32) {
+        let leading_zero_bits = (self.0 | 1).leading_zeros() & !3;
+        (self.0 << leading_zero_bits, 64 - leading_zero_bits)
+    }
+}
+
+/// A game token: up to 13 characters packed into a base-38 integer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Token(pub u64);
+
+const TOKEN_CHARACTERS: &[u8; 38] = b"\x000123456789abcdefghijklmnopqrstuvwxyz_";
+
+impl Token {
+    pub fn with_str<R>(self, use_text: impl FnOnce(&str) -> R) -> R {
+        let mut text = [0u8; 13];
+        let mut length = 0;
+        let mut rest = self.0;
+        while rest != 0 {
+            let digit = (rest % 38) as usize;
+            if digit != 0 {
+                text[length] = TOKEN_CHARACTERS[digit];
+                length += 1;
+            }
+            rest /= 38;
+        }
+        use_text(std::str::from_utf8(&text[..length]).expect("token characters are ASCII"))
+    }
+}
+
+impl Serialize for Token {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        self.with_str(|text| s.serialize_str(text))
+    }
+}
+
 const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
 
 impl Serialize for Uid {
@@ -34,7 +71,7 @@ pub struct Node {
     pub z: f64,
     pub rotation: f64,
     #[serde(rename = "rotationQuat")]
-    pub rotation_quat: [f64; 4],
+    pub rotation_quat: [f32; 4],
     #[serde(rename = "forwardItemUid")]
     pub forward_item_uid: Uid,
     #[serde(rename = "backwardItemUid")]
@@ -478,4 +515,33 @@ pub struct Poi {
     pub label: Option<String>,
     #[serde(rename = "nodeUid", skip_serializing_if = "Option::is_none")]
     pub node_uid: Option<Uid>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hex_text_order_matches_sorting_the_text() {
+        let mut uids: Vec<Uid> = [0, 1, 0xf, 0x10, 0xff, 0x100, 0x1000, 0x2935, u64::MAX]
+            .into_iter()
+            .flat_map(|v: u64| [v, v.wrapping_add(1), v.rotate_left(20)])
+            .map(Uid)
+            .collect();
+        let mut expected = uids.clone();
+        expected.sort_by_key(|uid| format!("{:x}", uid.0));
+        uids.sort_by_key(|uid| uid.hex_text_order());
+        assert_eq!(uids, expected);
+    }
+
+    #[test]
+    fn token_text_covers_every_length() {
+        let text = |value| Token(value).with_str(str::to_owned);
+        assert_eq!(text(0), "");
+        assert_eq!(text(1), "0");
+        assert_eq!(text(37), "_");
+        // A zero digit between two characters is skipped.
+        assert_eq!(text(38 * 38 + 1), "00");
+        assert_eq!(text(u64::MAX).len(), 13);
+    }
 }

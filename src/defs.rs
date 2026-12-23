@@ -1,12 +1,14 @@
-use crate::archive::CombinedEntries;
+use crate::archive::{CombinedEntries, FileEntry};
 use crate::formats::pmg::{parse_model_pmg, ModelDescription};
 use crate::formats::ppd::{parse_prefab_ppd, PrefabDescription};
 use crate::sii::{parse_sii_to_json, snake_to_camel};
+use rayon::prelude::*;
 use serde::ser::SerializeStruct;
 use serde::Serialize;
 use serde_json::{Map, Number, Value};
 // Deterministic hashers - see archive.rs.
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
+use std::sync::Arc;
 
 #[derive(Debug, Clone)]
 pub struct PrefabDescriptionPlus {
@@ -130,6 +132,32 @@ fn lane_offset_firsts(v: Option<&Value>) -> Vec<f64> {
     out
 }
 
+fn read_sii(entries: &CombinedEntries, path: &str) -> Option<Value> {
+    let raw = entries.get_file(path)?.read().ok()?;
+    parse_sii_to_json(path, &raw)
+}
+
+fn is_sii_file(name: &str) -> bool {
+    name.ends_with(".sui") || name.ends_with(".sii")
+}
+
+/// Results keep the order of `names`, because the last file wins when two define one token.
+fn parse_in_parallel<T: Send>(
+    names: &[String],
+    parse: impl Fn(&str) -> Option<T> + Sync,
+) -> Vec<T> {
+    names.par_iter().filter_map(|name| parse(name)).collect()
+}
+
+enum WorldDefs {
+    Prefabs(HashMap<String, PrefabDescriptionPlus>),
+    Models(HashMap<String, ModelDescriptionPlus>, HashSet<String>),
+    Signs(HashMap<String, Value>),
+    RoadLooks(HashMap<String, Value>),
+    TrafficLanes(HashMap<String, Value>),
+    SemaphoreProfiles(HashMap<String, Value>),
+}
+
 pub fn parse_def_files(entries: &CombinedEntries, application: &str) -> DefData {
     let mut def_data = DefData::default();
     let def_dir = entries.get_directory("def");
@@ -137,49 +165,32 @@ pub fn parse_def_files(entries: &CombinedEntries, application: &str) -> DefData 
 
     // cities
     if let Some(city_dir) = entries.get_directory("def/city") {
-        for f in &city_dir.files {
-            if !f.ends_with(".sui") && !f.ends_with(".sii") {
-                continue;
-            }
-            if f.contains("_car.")
+        let cities = parse_in_parallel(&city_dir.files, |f| {
+            if !is_sii_file(f)
+                || f.contains("_car.")
                 || f.contains("_bus.")
                 || f.contains("_trailer.")
                 || f.contains("_truck.")
                 || f.contains("_police.")
                 || f.contains("_templates.")
             {
-                continue;
+                return None;
             }
-            let path = format!("def/city/{}", f);
-            if let Some(file) = entries.get_file(&path) {
-                if let Ok(raw) = file.read() {
-                    if let Some(json) = parse_sii_to_json(&path, &raw) {
-                        if let Some((token, val)) = process_city_json(&json) {
-                            def_data.cities.insert(token, val);
-                        }
-                    }
-                }
-            }
-        }
+            process_city_json(&read_sii(entries, &format!("def/city/{}", f))?)
+        });
+        def_data.cities.extend(cities);
     }
 
     // companies
     if let Some(company_dir) = entries.get_directory("def/company") {
-        for f in &company_dir.files {
-            if !f.ends_with(".sui") && !f.ends_with(".sii") {
-                continue;
+        let companies = parse_in_parallel(&company_dir.files, |f| {
+            if !is_sii_file(f) {
+                return None;
             }
-            let path = format!("def/company/{}", f);
-            if let Some(file) = entries.get_file(&path) {
-                if let Ok(raw) = file.read() {
-                    if let Some(json) = parse_sii_to_json(&path, &raw) {
-                        if let Some((token, val)) = process_company_json(&json, entries) {
-                            def_data.companies.insert(token, val);
-                        }
-                    }
-                }
-            }
-        }
+            let json = read_sii(entries, &format!("def/company/{}", f))?;
+            process_company_json(&json, entries)
+        });
+        def_data.companies.extend(companies);
         // dealers: subdirectories without a company def get defaults
         for token in &company_dir.subdirectories {
             if def_data.companies.contains_key(token) {
@@ -206,63 +217,41 @@ pub fn parse_def_files(entries: &CombinedEntries, application: &str) -> DefData 
     // ferries
     if let Some(ferry_dir) = entries.get_directory("def/ferry") {
         if let Some(ferry_connections) = parse_ferry_connections(entries) {
-            for f in &ferry_dir.files {
-                if !f.ends_with(".sui") && !f.ends_with(".sii") {
-                    continue;
+            let ferries = parse_in_parallel(&ferry_dir.files, |f| {
+                if !is_sii_file(f) {
+                    return None;
                 }
-                let path = format!("def/ferry/{}", f);
-                if let Some(file) = entries.get_file(&path) {
-                    if let Ok(raw) = file.read() {
-                        if let Some(json) = parse_sii_to_json(&path, &raw) {
-                            if let Some((token, val)) =
-                                process_ferry_json(&json, &ferry_connections)
-                            {
-                                def_data.ferries.insert(token, val);
-                            }
-                        }
-                    }
-                }
-            }
+                let json = read_sii(entries, &format!("def/ferry/{}", f))?;
+                process_ferry_json(&json, &ferry_connections)
+            });
+            def_data.ferries.extend(ferries);
         }
     }
 
     // countries (+ speed limits)
     if let Some(country_dir) = entries.get_directory("def/country") {
-        for f in &country_dir.files {
-            if !f.ends_with(".sui") && !f.ends_with(".sii") {
-                continue;
+        let countries = parse_in_parallel(&country_dir.files, |f| {
+            if !is_sii_file(f) {
+                return None;
             }
             let path = format!("def/country/{}", f);
-            let Some(file) = entries.get_file(&path) else {
-                continue;
-            };
-            let Ok(raw) = file.read() else { continue };
-            let Some(json) = parse_sii_to_json(&path, &raw) else {
-                continue;
-            };
-            let Some((token, mut country)) = process_country_json(&json) else {
-                continue;
-            };
+            let (token, mut country) = process_country_json(&read_sii(entries, &path)?)?;
             let base = path.trim_end_matches(".sii").trim_end_matches(".sui");
             let speed_limits_path = format!("{}/speed_limits.sii", base);
-            let Some(speed_limits_file) = entries.get_file(&speed_limits_path) else {
-                continue;
-            };
-            if let Ok(sl_raw) = speed_limits_file.read() {
-                if let Some(sl_json) = parse_sii_to_json(&speed_limits_path, &sl_raw) {
-                    if let Some(sl) = process_speed_limit_json(&sl_json) {
-                        if let Value::Object(ref mut m) = country {
-                            m.insert("truckSpeedLimits".into(), sl);
-                        }
-                    }
-                }
+            entries.get_file(&speed_limits_path)?;
+            let speed_limits = read_sii(entries, &speed_limits_path)
+                .and_then(|json| process_speed_limit_json(&json));
+            if let (Some(speed_limits), Value::Object(fields)) = (speed_limits, &mut country) {
+                fields.insert("truckSpeedLimits".into(), speed_limits);
             }
-            def_data.countries.insert(token, country);
-        }
+            Some((token, country))
+        });
+        def_data.countries.extend(countries);
     }
 
     // def/world: prefab, model, sign, road_look
     if let Some(world_dir) = entries.get_directory("def/world") {
+        let mut world_files: Vec<(&str, String, Arc<dyn FileEntry>)> = Vec::new();
         for f in &world_dir.files {
             if !f.ends_with(".sii") {
                 continue;
@@ -283,44 +272,41 @@ pub fn parse_def_files(entries: &CombinedEntries, application: &str) -> DefData 
             // promods `road_look.sii` replaces the game's, losing ATS/base
             // looks). Merge every archive's version, last one wins per token.
             for file in entries.get_all_files(&path) {
-                let Ok(raw) = file.read() else { continue };
-                let Some(json) = parse_sii_to_json(&path, &raw) else {
-                    continue;
-                };
-                match kind {
-                    "prefab" => {
-                        for (token, val) in process_prefab_json(&json, entries) {
-                            def_data.prefabs.insert(token, val);
-                        }
-                    }
+                world_files.push((kind, path.clone(), file));
+            }
+        }
+        let world_defs: Vec<WorldDefs> = world_files
+            .par_iter()
+            .filter_map(|(kind, path, file)| {
+                let json = parse_sii_to_json(path, &file.read().ok()?)?;
+                Some(match *kind {
+                    "prefab" => WorldDefs::Prefabs(process_prefab_json(&json, entries)),
                     "model" => {
                         let (buildings, vegetation) = process_model_json(&json, entries);
-                        for (token, val) in buildings {
-                            def_data.models.insert(token, val);
-                        }
-                        def_data.vegetation.extend(vegetation);
+                        WorldDefs::Models(buildings, vegetation)
                     }
-                    "sign" => {
-                        for (token, val) in process_sign_json(&json) {
-                            def_data.signs.insert(token, val);
-                        }
-                    }
-                    "road_look" => {
-                        for (token, val) in process_road_look_json(&json) {
-                            def_data.road_looks.insert(token, val);
-                        }
-                    }
-                    "traffic_lane" => {
-                        for (token, val) in process_raw_unit_json(&json) {
-                            def_data.traffic_lanes.insert(token, val);
-                        }
-                    }
+                    "sign" => WorldDefs::Signs(process_sign_json(&json)),
+                    "road_look" => WorldDefs::RoadLooks(process_road_look_json(&json)),
+                    "traffic_lane" => WorldDefs::TrafficLanes(process_raw_unit_json(&json)),
                     "semaphore_profile" => {
-                        for (token, val) in process_raw_unit_json(&json) {
-                            def_data.semaphore_profiles.insert(token, val);
-                        }
+                        WorldDefs::SemaphoreProfiles(process_raw_unit_json(&json))
                     }
-                    _ => {}
+                    _ => return None,
+                })
+            })
+            .collect();
+        for defs in world_defs {
+            match defs {
+                WorldDefs::Prefabs(prefabs) => def_data.prefabs.extend(prefabs),
+                WorldDefs::Models(buildings, vegetation) => {
+                    def_data.models.extend(buildings);
+                    def_data.vegetation.extend(vegetation);
+                }
+                WorldDefs::Signs(signs) => def_data.signs.extend(signs),
+                WorldDefs::RoadLooks(road_looks) => def_data.road_looks.extend(road_looks),
+                WorldDefs::TrafficLanes(lanes) => def_data.traffic_lanes.extend(lanes),
+                WorldDefs::SemaphoreProfiles(profiles) => {
+                    def_data.semaphore_profiles.extend(profiles)
                 }
             }
         }
@@ -701,83 +687,87 @@ fn process_prefab_json(
     obj: &Value,
     entries: &CombinedEntries,
 ) -> HashMap<String, PrefabDescriptionPlus> {
-    let mut out = HashMap::default();
     let Some(pm) = obj.get("prefabModel").and_then(|v| v.as_object()) else {
-        return out;
+        return HashMap::default();
     };
-    for (k, o) in pm {
-        let token = k
-            .trim_start_matches('.')
-            .trim_start_matches("prefab.")
-            .to_string();
-        let Some(pd) = o.get("prefabDesc").and_then(|v| v.as_str()) else {
-            continue;
-        };
-        let path = pd.trim_start_matches('/').to_string();
-        let Some(file) = entries.get_file(&path) else {
-            eprintln!("warn: could not find prefab file for {}", token);
-            continue;
-        };
-        let Ok(raw) = file.read() else { continue };
-        match parse_prefab_ppd(&raw) {
-            Ok(prefab) => {
-                out.insert(token, PrefabDescriptionPlus { path, prefab });
+    let prefabs: Vec<(String, PrefabDescriptionPlus)> = pm
+        .iter()
+        .collect::<Vec<_>>()
+        .into_par_iter()
+        .filter_map(|(k, o)| {
+            let token = k
+                .trim_start_matches('.')
+                .trim_start_matches("prefab.")
+                .to_string();
+            let pd = o.get("prefabDesc").and_then(|v| v.as_str())?;
+            let path = pd.trim_start_matches('/').to_string();
+            let Some(file) = entries.get_file(&path) else {
+                eprintln!("warn: could not find prefab file for {}", token);
+                return None;
+            };
+            match parse_prefab_ppd(&file.read().ok()?) {
+                Ok(prefab) => Some((token, PrefabDescriptionPlus { path, prefab })),
+                Err(e) => {
+                    eprintln!("warn: could not parse ppd file for {}: {}", path, e);
+                    None
+                }
             }
-            Err(e) => {
-                eprintln!("warn: could not parse ppd file for {}: {}", path, e);
-            }
-        }
-    }
-    out
+        })
+        .collect();
+    prefabs.into_iter().collect()
+}
+
+fn model_token(unit_name: &str) -> String {
+    unit_name
+        .trim_start_matches('.')
+        .trim_start_matches("model.")
+        .to_string()
 }
 
 fn process_model_json(
     obj: &Value,
     entries: &CombinedEntries,
 ) -> (HashMap<String, ModelDescriptionPlus>, HashSet<String>) {
-    let mut buildings = HashMap::default();
-    let mut vegetation = HashSet::default();
     let Some(md) = obj.get("modelDef").and_then(|v| v.as_object()) else {
-        return (buildings, vegetation);
+        return Default::default();
     };
-    for (k, o) in md {
-        let token = k
-            .trim_start_matches('.')
-            .trim_start_matches("model.")
-            .to_string();
-        if o.get("vegetationModel").is_some() {
-            vegetation.insert(token.clone());
-        }
-        let Some(pd) = o.get("modelDesc").and_then(|v| v.as_str()) else {
-            continue;
-        };
-        let path = pd.trim_start_matches('/').to_string();
-        if !path.ends_with(".pmd") {
-            continue;
-        }
-        let is_building = (path.starts_with("model/building/")
-            || path.starts_with("model2/building/"))
-            || ((path.starts_with("model/panorama/") || path.starts_with("model2/panorama/"))
-                && path.contains("building"));
-        if !is_building {
-            continue;
-        }
-        let pmg_path = format!("{}.pmg", path.trim_end_matches(".pmd"));
-        let Some(file) = entries.get_file(&pmg_path) else {
-            eprintln!("warn: could not find pmg file {} for {}", pmg_path, k);
-            continue;
-        };
-        let Ok(raw) = file.read() else { continue };
-        match parse_model_pmg(&raw) {
-            Ok(model) => {
-                buildings.insert(token, ModelDescriptionPlus { path, model });
+    let vegetation = md
+        .iter()
+        .filter(|(_, o)| o.get("vegetationModel").is_some())
+        .map(|(k, _)| model_token(k))
+        .collect();
+    let buildings: Vec<(String, ModelDescriptionPlus)> = md
+        .iter()
+        .collect::<Vec<_>>()
+        .into_par_iter()
+        .filter_map(|(k, o)| {
+            let pd = o.get("modelDesc").and_then(|v| v.as_str())?;
+            let path = pd.trim_start_matches('/').to_string();
+            if !path.ends_with(".pmd") {
+                return None;
             }
-            Err(e) => {
-                eprintln!("warn: could not parse pmg file for {}: {}", pmg_path, e);
+            let is_building = (path.starts_with("model/building/")
+                || path.starts_with("model2/building/"))
+                || ((path.starts_with("model/panorama/") || path.starts_with("model2/panorama/"))
+                    && path.contains("building"));
+            if !is_building {
+                return None;
             }
-        }
-    }
-    (buildings, vegetation)
+            let pmg_path = format!("{}.pmg", path.trim_end_matches(".pmd"));
+            let Some(file) = entries.get_file(&pmg_path) else {
+                eprintln!("warn: could not find pmg file {} for {}", pmg_path, k);
+                return None;
+            };
+            match parse_model_pmg(&file.read().ok()?) {
+                Ok(model) => Some((model_token(k), ModelDescriptionPlus { path, model })),
+                Err(e) => {
+                    eprintln!("warn: could not parse pmg file for {}: {}", pmg_path, e);
+                    None
+                }
+            }
+        })
+        .collect();
+    (buildings.into_iter().collect(), vegetation)
 }
 
 fn process_sign_json(obj: &Value) -> HashMap<String, Value> {
@@ -1421,5 +1411,30 @@ mod tests {
         let combined = CombinedEntries::new(vec![Arc::new(archive)]);
         let defs = parse_def_files(&combined, "eut2");
         assert!(defs.ferries.is_empty());
+    }
+
+    #[test]
+    fn last_archive_wins_per_token_in_shared_world_files() {
+        let archive = |looks: &str| {
+            let mut archive = Entries::new(0);
+            insert_dir(&mut archive, "def/world", &["road_look.sii"]);
+            insert_file(
+                &mut archive,
+                "def/world/road_look.sii",
+                &format!("SiiNunit {{\n{looks}}}\n"),
+                Arc::new(AtomicUsize::new(0)),
+            );
+            Arc::new(archive)
+        };
+        let look = |token: &str, name: &str| {
+            format!("road_look : road.{token} {{\n name: \"{name}\"\n}}\n")
+        };
+        let mut archives = vec![archive(&(look("base", "Base") + &look("shared", "First")))];
+        archives.extend((0..50).map(|i| archive(&look("shared", &format!("Mod {i}")))));
+
+        let defs = parse_def_files(&CombinedEntries::new(archives), "eut2");
+
+        assert_eq!(defs.road_looks["base"]["name"], "Base");
+        assert_eq!(defs.road_looks["shared"]["name"], "Mod 49");
     }
 }

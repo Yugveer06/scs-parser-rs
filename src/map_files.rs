@@ -2,7 +2,8 @@
 //! Port of `packages/clis/parser/game-files/map-files-parser.ts` in truckermudgeon/maps.
 
 use crate::archive::{CombinedEntries, Entries, FileEntry};
-use crate::defs::{parse_def_files, DefData};
+use crate::defs::{parse_def_files, DefData, ModelDescriptionPlus, PrefabDescriptionPlus};
+use crate::details::{DetailBody, DetailRecord};
 use crate::formats::dds::parse_dds;
 use crate::formats::ppd::PrefabDescription;
 use crate::sector::parse_sector;
@@ -11,6 +12,8 @@ use crate::types::*;
 use serde_json::{Map as JsonMap, Value};
 // Deterministic hashers - see archive.rs.
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
+use std::collections::hash_map::Entry;
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -30,16 +33,28 @@ pub const ETS2_OTHER_ICONS: [&str; 12] = [
 ];
 
 pub struct SectorMap {
-    pub items: HashMap<u64, Item>,
-    pub nodes: HashMap<u64, Node>,
-    pub detail: Vec<(&'static str, Value)>,
+    /// Sorted by uid, one item per uid.
+    pub items: Vec<Item>,
+    pub nodes: Vec<Node>,
+    pub detail: Vec<DetailRecord>,
 }
 
+/// A definition written with its token as the first field.
+#[derive(serde::Serialize)]
+pub struct Described<T> {
+    pub token: String,
+    #[serde(flatten)]
+    pub description: T,
+}
+
+#[derive(Default)]
 pub struct MapFilesResult {
-    pub detail: std::collections::BTreeMap<String, Vec<Value>>,
+    pub detail: BTreeMap<&'static str, Vec<DetailRecord>>,
     pub map_name: String,
     pub only_defs: bool,
     pub defs: HashMap<String, Vec<Value>>,
+    pub prefab_descriptions: Vec<Described<PrefabDescriptionPlus>>,
+    pub model_descriptions: Vec<Described<ModelDescriptionPlus>>,
     pub icons: HashMap<String, Vec<u8>>,
     pub nodes: Vec<Node>,
     pub roads: Vec<Road>,
@@ -48,7 +63,6 @@ pub struct MapFilesResult {
     pub signs: Vec<Sign>,
     pub triggers: Vec<Trigger>,
     pub map_areas: Vec<MapArea>,
-    pub cities: Vec<Value>,
     pub companies: Vec<CompanyItem>,
     pub cutscenes: Vec<Cutscene>,
     pub dividers: Vec<Divider>,
@@ -56,6 +70,53 @@ pub struct MapFilesResult {
     pub elevation: Vec<[i32; 3]>,
     pub trajectories: Vec<TrajectoryItem>,
     pub ferries: Vec<Value>,
+}
+
+/// Sorts by uid. When a uid repeats, the entry that came last is kept.
+fn sort_by_uid_keep_last<T>(entries: &mut Vec<T>, uid: impl Fn(&T) -> u64) {
+    entries.sort_by_key(|entry| uid(entry));
+    entries.dedup_by(|later, earlier| {
+        let same_uid = uid(later) == uid(earlier);
+        if same_uid {
+            std::mem::swap(later, earlier);
+        }
+        same_uid
+    });
+}
+
+struct NodeTable {
+    nodes: Vec<Node>,
+    index_by_uid: HashMap<u64, u32>,
+}
+
+impl NodeTable {
+    fn with_capacity(capacity: usize) -> Self {
+        Self {
+            nodes: Vec::with_capacity(capacity),
+            index_by_uid: HashMap::with_capacity_and_hasher(capacity, Default::default()),
+        }
+    }
+
+    /// Replaces an earlier node with the same uid.
+    fn insert(&mut self, node: Node) {
+        match self.index_by_uid.entry(node.uid.0) {
+            Entry::Occupied(entry) => self.nodes[*entry.get() as usize] = node,
+            Entry::Vacant(entry) => {
+                entry.insert(self.nodes.len() as u32);
+                self.nodes.push(node);
+            }
+        }
+    }
+
+    fn get(&self, uid: &u64) -> Option<&Node> {
+        self.index_by_uid
+            .get(uid)
+            .map(|index| &self.nodes[*index as usize])
+    }
+
+    fn contains(&self, uid: &u64) -> bool {
+        self.index_by_uid.contains_key(uid)
+    }
 }
 
 fn vec_of<T: serde::Serialize>(v: &[T]) -> Vec<Value> {
@@ -113,7 +174,6 @@ pub fn parse_map_files(
         .unwrap_or_default();
 
     let def_data = parse_def_files(&combined, &application);
-    let mut def_data = def_data;
 
     print_time("defs");
 
@@ -166,100 +226,40 @@ pub fn parse_map_files(
     .to_string();
 
     if only_defs {
+        let (defs, prefab_descriptions, model_descriptions) = to_def_data(def_data, &l10n);
         return Ok(MapFilesResult {
-            detail: Default::default(),
             map_name,
             only_defs: true,
-            defs: to_def_data(&def_data, &l10n),
-            icons: HashMap::default(),
-            nodes: vec![],
-            roads: vec![],
-            prefabs: vec![],
-            models: vec![],
-            signs: vec![],
-            triggers: vec![],
-            map_areas: vec![],
-            cities: vec![],
-            companies: vec![],
-            cutscenes: vec![],
-            dividers: vec![],
-            pois: vec![],
-            elevation: vec![],
-            trajectories: vec![],
-            ferries: vec![],
+            defs,
+            prefab_descriptions,
+            model_descriptions,
+            ..Default::default()
         });
     }
 
-    let (
-        defs,
-        nodes,
-        roads,
-        prefabs,
-        models,
-        signs,
-        triggers,
-        map_areas,
-        cities,
-        companies,
-        cutscenes,
-        dividers,
-        pois,
-        elevation,
-        trajectories,
-        ferries,
-    ) = post_process(&mut def_data, &sector_data, &icons, &l10n);
+    let mut detail: BTreeMap<&'static str, Vec<DetailRecord>> = DetailBody::KINDS
+        .into_iter()
+        .map(|kind| (kind, Vec::new()))
+        .collect();
+    for sector in sector_data.values_mut() {
+        for record in std::mem::take(&mut sector.detail) {
+            detail.entry(record.body.kind()).or_default().push(record);
+        }
+    }
+    for records in detail.values_mut() {
+        records.sort_by_key(|record| record.uid.hex_text_order());
+        records.dedup_by_key(|record| record.uid);
+    }
+
+    let result = MapFilesResult {
+        detail,
+        map_name,
+        ..post_process(def_data, sector_data, &icons, &l10n)
+    };
 
     print_time("post-process");
 
-    let mut detail: std::collections::BTreeMap<String, Vec<Value>> = [
-        "roadDetails",
-        "prefabDetails",
-        "tunnels",
-        "fuelPumps",
-        "garages",
-        "services",
-        "busStops",
-        "trafficRules",
-        "gates",
-        "signDetails",
-    ]
-    .into_iter()
-    .map(|k| (k.to_string(), Vec::new()))
-    .collect();
-    for sector in sector_data.values() {
-        for (kind, value) in &sector.detail {
-            detail
-                .entry((*kind).to_string())
-                .or_default()
-                .push(value.clone());
-        }
-    }
-    for values in detail.values_mut() {
-        values.sort_by(|a, b| a["uid"].as_str().cmp(&b["uid"].as_str()));
-        values.dedup_by(|a, b| a["uid"] == b["uid"]);
-    }
-    Ok(MapFilesResult {
-        detail,
-        map_name,
-        only_defs: false,
-        defs,
-        icons,
-        nodes,
-        roads,
-        prefabs,
-        models,
-        signs,
-        triggers,
-        map_areas,
-        cities,
-        companies,
-        cutscenes,
-        dividers,
-        pois,
-        elevation,
-        trajectories,
-        ferries,
-    })
+    Ok(MapFilesResult { icons, ..result })
 }
 
 fn parse_application(entries: &CombinedEntries) -> String {
@@ -449,24 +449,29 @@ pub fn parse_sector_files(
             continue;
         };
         let sector_map = sectors.entry(key).or_insert_with(|| SectorMap {
-            items: HashMap::default(),
-            nodes: HashMap::default(),
+            items: Vec::new(),
+            nodes: Vec::new(),
             detail: Vec::new(),
         });
-        for (kind, mut value) in sec.detail {
-            value["sectorX"] = serde_json::json!(sx);
-            value["sectorY"] = serde_json::json!(sy);
-            sector_map.detail.push((kind, value));
+        for mut record in sec.detail {
+            record.sector_x = sx;
+            record.sector_y = sy;
+            sector_map.detail.push(record);
         }
         for mut item in sec.items {
             set_item_xy(&mut item, sx, sy);
-            sector_map.items.insert(item.uid(), item);
+            sector_map.items.push(item);
         }
         for mut node in sec.nodes {
             node.sector_x = sx;
             node.sector_y = sy;
-            sector_map.nodes.insert(node.uid.0, node);
+            sector_map.nodes.push(node);
         }
+    }
+    for sector_map in sectors.values_mut() {
+        sort_by_uid_keep_last(&mut sector_map.items, Item::uid);
+        sector_map.items.shrink_to_fit();
+        sector_map.nodes.shrink_to_fit();
     }
     (maps.join("+"), sectors)
 }
@@ -703,14 +708,14 @@ fn add_ref(v: &mut Vec<u64>, seen: &mut HashSet<u64>, uid: u64) {
     }
 }
 
-fn check_reference<T: Eq + std::hash::Hash + std::fmt::Debug>(
+fn check_reference<T: std::fmt::Debug>(
     refs: &[T],
-    store: &HashSet<T>,
+    is_known: impl Fn(&T) -> bool,
     field_name: &str,
     item_uid: u64,
 ) {
     for r in refs {
-        if !store.contains(r) {
+        if !is_known(r) {
             eprintln!("unknown {} {:?} for item 0x{:x}.", field_name, r, item_uid);
         }
     }
@@ -796,7 +801,7 @@ fn to_map_position(
     position: (f64, f64),
     prefab_item: &Prefab,
     prefab_description: &PrefabDescription,
-    nodes: &HashMap<u64, &Node>,
+    nodes: &NodeTable,
 ) -> (f64, f64) {
     let Some(origin_node) = nodes.get(&prefab_item.node_uids[0].0) else {
         eprintln!(
@@ -897,146 +902,92 @@ fn with_localized_name(mut v: Value, l10n: &HashMap<String, String>) -> Value {
     v
 }
 
-fn values_with_tokens(map: &HashMap<String, Value>) -> Vec<Value> {
-    let mut out = Vec::new();
+fn values_with_tokens(map: HashMap<String, Value>) -> Vec<Value> {
+    let mut out = Vec::with_capacity(map.len());
     for (token, v) in map {
-        let obj = match v {
-            Value::Object(o) => o.clone(),
-            _ => JsonMap::new(),
-        };
         let mut n = JsonMap::new();
-        n.insert("token".into(), Value::String(token.clone()));
-        for (k, val) in obj {
-            n.insert(k, val);
+        n.insert("token".into(), Value::String(token));
+        if let Value::Object(fields) = v {
+            for (k, val) in fields {
+                n.insert(k, val);
+            }
         }
         out.push(Value::Object(n));
     }
+    sorted_by_token(out)
+}
+
+fn described<T>(map: HashMap<String, T>) -> Vec<Described<T>> {
+    let mut out: Vec<Described<T>> = map
+        .into_iter()
+        .map(|(token, description)| Described { token, description })
+        .collect();
+    out.sort_by(|a, b| a.token.cmp(&b.token));
     out
 }
 
-fn values_with_tokens_serde<V: serde::Serialize>(map: &HashMap<String, V>) -> Vec<Value> {
-    let mut out = Vec::new();
-    for (token, v) in map {
-        let obj = match serde_json::to_value(v) {
-            Ok(Value::Object(o)) => o,
-            _ => JsonMap::new(),
-        };
-        let mut n = JsonMap::new();
-        n.insert("token".into(), Value::String(token.clone()));
-        for (k, val) in obj {
-            n.insert(k, val);
-        }
-        out.push(Value::Object(n));
-    }
-    out
-}
-
-fn to_def_data(def_data: &DefData, l10n: &HashMap<String, String>) -> HashMap<String, Vec<Value>> {
-    let mut defs = HashMap::default();
-    defs.insert(
-        "countries".into(),
-        sorted_by_token(
-            values_with_tokens(&def_data.countries)
-                .into_iter()
-                .map(|v| with_localized_name(v, l10n))
-                .collect(),
-        ),
-    );
-    defs.insert(
-        "companyDefs".into(),
-        sorted_by_token(values_with_tokens(&def_data.companies)),
-    );
-    defs.insert(
-        "roadLooks".into(),
-        sorted_by_token(values_with_tokens(&def_data.road_looks)),
-    );
-    defs.insert(
-        "trafficLanes".into(),
-        sorted_by_token(values_with_tokens(&def_data.traffic_lanes)),
-    );
-    defs.insert(
-        "semaphoreProfiles".into(),
-        sorted_by_token(values_with_tokens(&def_data.semaphore_profiles)),
-    );
-    defs.insert(
-        "prefabDescriptions".into(),
-        sorted_by_token(values_with_tokens_serde(&def_data.prefabs)),
-    );
-    defs.insert(
-        "modelDescriptions".into(),
-        sorted_by_token(values_with_tokens_serde(&def_data.models)),
-    );
-    defs.insert(
-        "signDescriptions".into(),
-        sorted_by_token(values_with_tokens(&def_data.signs)),
-    );
-    defs.insert(
-        "achievements".into(),
-        sorted_by_token(values_with_tokens(&def_data.achievements)),
-    );
-    defs.insert(
-        "routes".into(),
-        sorted_by_token(values_with_tokens(&def_data.routes)),
-    );
-    defs.insert(
-        "mileageTargets".into(),
-        sorted_by_token(values_with_tokens(&def_data.mileage_targets)),
-    );
-    defs
-}
-
-#[allow(clippy::type_complexity)]
-fn post_process(
-    def_data: &mut DefData,
-    sectors: &HashMap<String, SectorMap>,
-    icons: &HashMap<String, Vec<u8>>,
+fn to_def_data(
+    def_data: DefData,
     l10n: &HashMap<String, String>,
 ) -> (
     HashMap<String, Vec<Value>>,
-    Vec<Node>,
-    Vec<Road>,
-    Vec<Prefab>,
-    Vec<Model>,
-    Vec<Sign>,
-    Vec<Trigger>,
-    Vec<MapArea>,
-    Vec<Value>,
-    Vec<CompanyItem>,
-    Vec<Cutscene>,
-    Vec<Divider>,
-    Vec<Poi>,
-    Vec<[i32; 3]>,
-    Vec<TrajectoryItem>,
-    Vec<Value>,
+    Vec<Described<PrefabDescriptionPlus>>,
+    Vec<Described<ModelDescriptionPlus>>,
 ) {
+    let countries = values_with_tokens(def_data.countries)
+        .into_iter()
+        .map(|v| with_localized_name(v, l10n))
+        .collect();
+    let mut defs = HashMap::default();
+    defs.insert("countries".into(), countries);
+    for (name, values) in [
+        ("companyDefs", def_data.companies),
+        ("roadLooks", def_data.road_looks),
+        ("trafficLanes", def_data.traffic_lanes),
+        ("semaphoreProfiles", def_data.semaphore_profiles),
+        ("signDescriptions", def_data.signs),
+        ("achievements", def_data.achievements),
+        ("routes", def_data.routes),
+        ("mileageTargets", def_data.mileage_targets),
+    ] {
+        defs.insert(name.into(), values_with_tokens(values));
+    }
+    (
+        defs,
+        described(def_data.prefabs),
+        described(def_data.models),
+    )
+}
+
+fn post_process(
+    mut def_data: DefData,
+    mut sectors: HashMap<String, SectorMap>,
+    icons: &HashMap<String, Vec<u8>>,
+    l10n: &HashMap<String, String>,
+) -> MapFilesResult {
     eprintln!("building node and item LUTs...");
-    let mut nodes_by_uid: HashMap<u64, &Node> = HashMap::default();
-    let mut items_by_uid: HashMap<u64, &Item> = HashMap::default();
-    let mut sector_keys: Vec<&String> = sectors.keys().collect();
+    let mut sector_keys: Vec<String> = sectors.keys().cloned().collect();
     sector_keys.sort();
-    for key in sector_keys {
-        let sm = &sectors[key];
-        for (k, v) in &sm.nodes {
-            nodes_by_uid.insert(*k, v);
-        }
-        for (k, v) in &sm.items {
-            items_by_uid.insert(*k, v);
+    let mut nodes_by_uid =
+        NodeTable::with_capacity(sectors.values().map(|sector| sector.nodes.len()).sum());
+    let mut items_by_uid: Vec<(u64, &Item)> =
+        Vec::with_capacity(sectors.values().map(|sector| sector.items.len()).sum());
+    for key in &sector_keys {
+        let sector = sectors.get_mut(key).expect("key comes from this map");
+        for node in std::mem::take(&mut sector.nodes) {
+            nodes_by_uid.insert(node);
         }
     }
-    eprintln!("built {} node LUT entries", nodes_by_uid.len());
+    for key in &sector_keys {
+        items_by_uid.extend(sectors[key].items.iter().map(|item| (item.uid(), item)));
+    }
+    sort_by_uid_keep_last(&mut items_by_uid, |(uid, _)| *uid);
+    eprintln!("built {} node LUT entries", nodes_by_uid.nodes.len());
     eprintln!("built {} item LUT entries", items_by_uid.len());
 
-    let road_look_tokens: HashSet<&String> = def_data.road_looks.keys().collect();
-    let prefab_tokens: HashSet<&String> = def_data.prefabs.keys().collect();
-    let ferry_tokens: HashSet<&String> = def_data.ferries.keys().collect();
-    let city_tokens: HashSet<&String> = def_data.cities.keys().collect();
-    let sign_tokens: HashSet<&String> = def_data.signs.keys().collect();
-    let model_tokens: HashSet<&String> = def_data.models.keys().collect();
-    let icon_tokens: HashSet<&String> = icons.keys().collect();
-    let node_uid_set: HashSet<u64> = nodes_by_uid.keys().copied().collect();
+    let is_known_node = |uid: &u64| nodes_by_uid.contains(uid);
 
-    let mut referenced_node_uids: Vec<u64> = Vec::new();
-    let mut referenced_seen: HashSet<u64> = HashSet::default();
+    let mut referenced_node_uids: HashSet<u64> = HashSet::default();
     let mut elevation_node_uids: Vec<u64> = Vec::new();
     let mut elevation_seen: HashSet<u64> = HashSet::default();
     let mut referenced_prefab_tokens: HashSet<String> = HashSet::default();
@@ -1053,10 +1004,7 @@ fn post_process(
     let mut poiful_items: Vec<&Item> = Vec::new();
     let mut trajectories: Vec<TrajectoryItem> = Vec::new();
 
-    let mut item_uids: Vec<u64> = items_by_uid.keys().copied().collect();
-    item_uids.sort_unstable();
-    for uid in item_uids {
-        let item = items_by_uid[&uid];
+    for &(_, item) in &items_by_uid {
         match item {
             Item::City(c) => {
                 city_areas.entry(c.token.clone()).or_default().push(c);
@@ -1064,27 +1012,19 @@ fn post_process(
             Item::Road(r) => {
                 check_reference(
                     &[&r.road_look_token],
-                    &road_look_tokens,
+                    |token| def_data.road_looks.contains_key(*token),
                     "roadLookToken",
                     r.uid.0,
                 );
                 check_reference(
                     &[r.start_node_uid.0],
-                    &node_uid_set,
+                    is_known_node,
                     "startNodeUid",
                     r.uid.0,
                 );
-                check_reference(&[r.end_node_uid.0], &node_uid_set, "endNodeUid", r.uid.0);
-                add_ref(
-                    &mut referenced_node_uids,
-                    &mut referenced_seen,
-                    r.start_node_uid.0,
-                );
-                add_ref(
-                    &mut referenced_node_uids,
-                    &mut referenced_seen,
-                    r.end_node_uid.0,
-                );
+                check_reference(&[r.end_node_uid.0], is_known_node, "endNodeUid", r.uid.0);
+                referenced_node_uids.insert(r.start_node_uid.0);
+                referenced_node_uids.insert(r.end_node_uid.0);
                 add_ref(
                     &mut elevation_node_uids,
                     &mut elevation_seen,
@@ -1097,18 +1037,23 @@ fn post_process(
                 );
             }
             Item::Prefab(p) => {
-                check_reference(&[&p.token], &prefab_tokens, "prefab token", p.uid.0);
-                if !prefab_tokens.contains(&p.token) {
+                check_reference(
+                    &[&p.token],
+                    |token| def_data.prefabs.contains_key(*token),
+                    "prefab token",
+                    p.uid.0,
+                );
+                if !def_data.prefabs.contains_key(&p.token) {
                     // No prefabDescription exists for this token anywhere in
                     // the loaded archives; the generator cannot render it and
                     // the reference extraction omits such items.
                     continue;
                 }
                 let uids: Vec<u64> = p.node_uids.iter().map(|u| u.0).collect();
-                check_reference(&uids, &node_uid_set, "nodeUids", p.uid.0);
+                check_reference(&uids, is_known_node, "nodeUids", p.uid.0);
                 referenced_prefab_tokens.insert(p.token.clone());
                 for uid in &uids {
-                    add_ref(&mut referenced_node_uids, &mut referenced_seen, *uid);
+                    referenced_node_uids.insert(*uid);
                     add_ref(&mut elevation_node_uids, &mut elevation_seen, *uid);
                 }
                 prefabs.push(p.clone());
@@ -1117,89 +1062,85 @@ fn post_process(
             }
             Item::MapArea(a) => {
                 let uids: Vec<u64> = a.node_uids.iter().map(|u| u.0).collect();
-                check_reference(&uids, &node_uid_set, "nodeUids", a.uid.0);
+                check_reference(&uids, is_known_node, "nodeUids", a.uid.0);
                 for uid in &uids {
-                    add_ref(&mut referenced_node_uids, &mut referenced_seen, *uid);
+                    referenced_node_uids.insert(*uid);
                     add_ref(&mut elevation_node_uids, &mut elevation_seen, *uid);
                 }
                 map_areas.push(a.clone());
             }
             Item::MapOverlay(o) => {
-                check_reference(&[o.node_uid.0], &node_uid_set, "nodeUid", o.uid.0);
-                add_ref(
-                    &mut referenced_node_uids,
-                    &mut referenced_seen,
-                    o.node_uid.0,
-                );
+                check_reference(&[o.node_uid.0], is_known_node, "nodeUid", o.uid.0);
+                referenced_node_uids.insert(o.node_uid.0);
                 poiful_items.push(item);
             }
             Item::Ferry(f) => {
-                check_reference(&[f.node_uid.0], &node_uid_set, "nodeUid", f.uid.0);
-                check_reference(&[&f.token], &ferry_tokens, "ferry token", f.uid.0);
-                if ferry_tokens.contains(&f.token) {
-                    add_ref(
-                        &mut referenced_node_uids,
-                        &mut referenced_seen,
-                        f.node_uid.0,
-                    );
+                check_reference(&[f.node_uid.0], is_known_node, "nodeUid", f.uid.0);
+                check_reference(
+                    &[&f.token],
+                    |token| def_data.ferries.contains_key(*token),
+                    "ferry token",
+                    f.uid.0,
+                );
+                if def_data.ferries.contains_key(&f.token) {
+                    referenced_node_uids.insert(f.node_uid.0);
                     ferry_items.insert(f.token.clone(), f);
                     poiful_items.push(item);
                 }
             }
             Item::Company(c) => {
-                check_reference(&[c.node_uid.0], &node_uid_set, "nodeUid", c.uid.0);
-                check_reference(&[&c.token], &icon_tokens, "company token", c.uid.0);
-                check_reference(&[&c.city_token], &city_tokens, "city token", c.uid.0);
-                add_ref(
-                    &mut referenced_node_uids,
-                    &mut referenced_seen,
-                    c.node_uid.0,
+                check_reference(&[c.node_uid.0], is_known_node, "nodeUid", c.uid.0);
+                check_reference(
+                    &[&c.token],
+                    |token| icons.contains_key(*token),
+                    "company token",
+                    c.uid.0,
                 );
+                check_reference(
+                    &[&c.city_token],
+                    |token| def_data.cities.contains_key(*token),
+                    "city token",
+                    c.uid.0,
+                );
+                referenced_node_uids.insert(c.node_uid.0);
                 poiful_items.push(item);
             }
             Item::Cutscene(c) => {
-                check_reference(&[c.node_uid.0], &node_uid_set, "nodeUid", c.uid.0);
-                add_ref(
-                    &mut referenced_node_uids,
-                    &mut referenced_seen,
-                    c.node_uid.0,
-                );
+                check_reference(&[c.node_uid.0], is_known_node, "nodeUid", c.uid.0);
+                referenced_node_uids.insert(c.node_uid.0);
                 poiful_items.push(item);
                 cutscenes.push(c.clone());
             }
             Item::Trigger(t) => {
                 let uids: Vec<u64> = t.node_uids.iter().map(|u| u.0).collect();
-                check_reference(&uids, &node_uid_set, "nodeUids", t.uid.0);
+                check_reference(&uids, is_known_node, "nodeUids", t.uid.0);
                 for uid in &uids {
-                    add_ref(&mut referenced_node_uids, &mut referenced_seen, *uid);
+                    referenced_node_uids.insert(*uid);
                 }
                 poiful_items.push(item);
                 triggers.push(t.clone());
             }
             Item::Sign(s) => {
-                check_reference(&[s.node_uid.0], &node_uid_set, "nodeUid", s.uid.0);
-                check_reference(&[&s.token], &sign_tokens, "sign token", s.uid.0);
-                referenced_sign_tokens.insert(s.token.clone());
-                add_ref(
-                    &mut referenced_node_uids,
-                    &mut referenced_seen,
-                    s.node_uid.0,
+                check_reference(&[s.node_uid.0], is_known_node, "nodeUid", s.uid.0);
+                check_reference(
+                    &[&s.token],
+                    |token| def_data.signs.contains_key(*token),
+                    "sign token",
+                    s.uid.0,
                 );
+                referenced_sign_tokens.insert(s.token.clone());
+                referenced_node_uids.insert(s.node_uid.0);
                 signs.push(s.clone());
             }
             Item::Model(m) => {
-                if !model_tokens.contains(&m.token) {
+                if !def_data.models.contains_key(&m.token) {
                     if def_data.vegetation.contains(&m.token) {
                         add_ref(&mut elevation_node_uids, &mut elevation_seen, m.node_uid.0);
                     }
                     continue;
                 }
-                check_reference(&[m.node_uid.0], &node_uid_set, "startNodeUid", m.uid.0);
-                add_ref(
-                    &mut referenced_node_uids,
-                    &mut referenced_seen,
-                    m.node_uid.0,
-                );
+                check_reference(&[m.node_uid.0], is_known_node, "startNodeUid", m.uid.0);
+                referenced_node_uids.insert(m.node_uid.0);
                 models.push(m.clone());
             }
             Item::Terrain(t) => {
@@ -1240,9 +1181,9 @@ fn post_process(
             }
             Item::TrajectoryItem(t) => {
                 let uids: Vec<u64> = t.node_uids.iter().map(|u| u.0).collect();
-                check_reference(&uids, &node_uid_set, "nodeUids", t.uid.0);
+                check_reference(&uids, is_known_node, "nodeUids", t.uid.0);
                 for uid in &uids {
-                    add_ref(&mut referenced_node_uids, &mut referenced_seen, *uid);
+                    referenced_node_uids.insert(*uid);
                 }
                 trajectories.push(t.clone());
             }
@@ -1604,7 +1545,7 @@ fn post_process(
             obj.insert("y".into(), Value::from(non_hidden.y));
             obj.insert("areas".into(), Value::Array(vec_of(areas)));
         }
-        cities.push(v);
+        cities.push(with_localized_name(v, l10n));
     }
     cities = sorted_by_token(cities);
 
@@ -1683,29 +1624,29 @@ fn post_process(
     ferries = sorted_by_token(ferries);
 
     // Flag roads as possibly having terrain splitting them.
-    let sector_list: Vec<&SectorMap> = sectors.values().collect();
+    let sector_items: Vec<Vec<Item>> = sectors.into_values().map(|sector| sector.items).collect();
     let per_sector: Vec<(Vec<Road>, Vec<Divider>, usize)> = {
         use rayon::prelude::*;
-        sector_list
-            .par_iter()
-            .map(|sm| {
-                let mut sector_roads: Vec<&Road> = Vec::new();
-                let mut sector_terrains: Vec<&Terrain> = Vec::new();
+        sector_items
+            .into_par_iter()
+            .map(|items| {
+                let mut sector_roads: Vec<Road> = Vec::new();
+                let mut sector_terrains: Vec<Terrain> = Vec::new();
                 let mut sector_dividers: Vec<Divider> = Vec::new();
-                for item in sm.items.values() {
+                for item in items {
                     match item {
                         Item::Road(r) => sector_roads.push(r),
                         Item::Terrain(t) => sector_terrains.push(t),
                         Item::Building(b) => {
                             if b.scheme == "scheme20" {
-                                sector_dividers.push(Divider::Building(b.clone()));
+                                sector_dividers.push(Divider::Building(b));
                             }
                         }
                         Item::Curve(c)
                             if c.subcurves.iter().all(|sc| sc.model != "0i03a")
                                 && c.subcurves.iter().all(|sc| sc.model != "0i03b") =>
                         {
-                            sector_dividers.push(Divider::Curve(c.clone()));
+                            sector_dividers.push(Divider::Curve(c));
                         }
                         _ => {}
                     }
@@ -1742,7 +1683,7 @@ fn post_process(
                         None
                     };
 
-                    for r in sector_roads {
+                    for mut r in sector_roads {
                         let (Some(r_start), Some(r_end)) = (
                             nodes_by_uid.get(&r.start_node_uid.0),
                             nodes_by_uid.get(&r.end_node_uid.0),
@@ -1753,13 +1694,10 @@ fn post_process(
                             .as_ref()
                             .is_some_and(|g| g.matches(r_start.x, r_start.y, r_end.x, r_end.y));
                         if divided {
-                            let mut r2 = r.clone();
-                            r2.maybe_divided = Some(true);
-                            sector_roads_out.push(r2);
+                            r.maybe_divided = Some(true);
                             sector_split_count += 1;
-                        } else {
-                            sector_roads_out.push(r.clone());
                         }
+                        sector_roads_out.push(r);
                     }
                 }
 
@@ -1779,8 +1717,8 @@ fn post_process(
                 Divider::Building(b) => (b.start_node_uid.0, b.end_node_uid.0),
                 Divider::Curve(c) => (c.start_node_uid.0, c.end_node_uid.0),
             };
-            add_ref(&mut referenced_node_uids, &mut referenced_seen, su);
-            add_ref(&mut referenced_node_uids, &mut referenced_seen, eu);
+            referenced_node_uids.insert(su);
+            referenced_node_uids.insert(eu);
             dividers.push(d);
         }
     }
@@ -1809,7 +1747,7 @@ fn post_process(
         let Some(uid) = node_uid.and_then(|s| u64::from_str_radix(s, 16).ok()) else {
             continue;
         };
-        if nodes_by_uid.contains_key(&uid) {
+        if nodes_by_uid.contains(&uid) {
             patch_targets.push((token.clone(), uid));
             eprintln!("node {:x} found for mileage target {}", uid, token);
         }
@@ -1844,115 +1782,36 @@ fn post_process(
         Divider::Curve(c) => c.uid.0,
     });
     trajectories.sort_by_key(|t| t.uid.0);
-    let mut referenced_nodes: Vec<Node> = Vec::new();
-    for uid in &referenced_node_uids {
-        if let Some(node) = nodes_by_uid.get(uid) {
-            referenced_nodes.push((*node).clone());
-        }
-    }
-    referenced_nodes.sort_by_key(|n| n.uid.0);
-    let mut elevation_nodes: Vec<Node> = Vec::new();
-    for uid in &elevation_node_uids {
-        if let Some(node) = nodes_by_uid.get(uid) {
-            elevation_nodes.push((*node).clone());
-        }
-    }
-    let elevation: Vec<[i32; 3]> = elevation_nodes
+    let elevation: Vec<[i32; 3]> = elevation_node_uids
         .iter()
+        .filter_map(|uid| nodes_by_uid.get(uid))
         .map(|n| [n.x.round() as i32, n.y.round() as i32, n.z.round() as i32])
         .collect();
+    let mut nodes = nodes_by_uid.nodes;
+    nodes.retain(|node| referenced_node_uids.contains(&node.uid.0));
+    nodes.shrink_to_fit();
+    nodes.sort_unstable_by_key(|node| node.uid.0);
 
-    let mut defs = HashMap::default();
-    defs.insert(
-        "countries".into(),
-        sorted_by_token(
-            values_with_tokens(&def_data.countries)
-                .into_iter()
-                .map(|v| with_localized_name(v, l10n))
-                .collect(),
-        ),
-    );
-    defs.insert(
-        "cities".into(),
-        sorted_by_token(
-            cities
-                .clone()
-                .into_iter()
-                .map(|v| with_localized_name(v, l10n))
-                .collect(),
-        ),
-    );
-    defs.insert(
-        "companyDefs".into(),
-        sorted_by_token(values_with_tokens(&def_data.companies)),
-    );
-    defs.insert(
-        "roadLooks".into(),
-        sorted_by_token(values_with_tokens(&def_data.road_looks)),
-    );
-    defs.insert(
-        "trafficLanes".into(),
-        sorted_by_token(values_with_tokens(&def_data.traffic_lanes)),
-    );
-    defs.insert(
-        "semaphoreProfiles".into(),
-        sorted_by_token(values_with_tokens(&def_data.semaphore_profiles)),
-    );
-    defs.insert(
-        "prefabDescriptions".into(),
-        sorted_by_token(
-            values_with_tokens_serde(&def_data.prefabs)
-                .into_iter()
-                .filter(|v| {
-                    v.get("token")
-                        .and_then(|t| t.as_str())
-                        .map(|t| referenced_prefab_tokens.contains(t))
-                        .unwrap_or(false)
-                })
-                .collect(),
-        ),
-    );
-    defs.insert(
-        "modelDescriptions".into(),
-        sorted_by_token(values_with_tokens_serde(&def_data.models)),
-    );
-    defs.insert(
-        "signDescriptions".into(),
-        sorted_by_token(
-            values_with_tokens(&def_data.signs)
-                .into_iter()
-                .filter(|v| {
-                    v.get("token")
-                        .and_then(|t| t.as_str())
-                        .map(|t| referenced_sign_tokens.contains(t))
-                        .unwrap_or(false)
-                })
-                .collect(),
-        ),
-    );
-    defs.insert(
-        "achievements".into(),
-        sorted_by_token(values_with_tokens(&def_data.achievements)),
-    );
-    defs.insert(
-        "routes".into(),
-        sorted_by_token(values_with_tokens(&def_data.routes)),
-    );
-    defs.insert(
-        "mileageTargets".into(),
-        sorted_by_token(values_with_tokens(&def_data.mileage_targets)),
-    );
+    def_data
+        .prefabs
+        .retain(|token, _| referenced_prefab_tokens.contains(token));
+    def_data
+        .signs
+        .retain(|token, _| referenced_sign_tokens.contains(token));
+    let (mut defs, prefab_descriptions, model_descriptions) = to_def_data(def_data, l10n);
+    defs.insert("cities".into(), cities);
 
-    (
+    MapFilesResult {
         defs,
-        referenced_nodes,
+        prefab_descriptions,
+        model_descriptions,
+        nodes,
         roads,
         prefabs,
         models,
         signs,
         triggers,
         map_areas,
-        cities,
         companies,
         cutscenes,
         dividers,
@@ -1960,7 +1819,8 @@ fn post_process(
         elevation,
         trajectories,
         ferries,
-    )
+        ..Default::default()
+    }
 }
 
 fn sorted_by_token(mut v: Vec<Value>) -> Vec<Value> {
@@ -1994,7 +1854,7 @@ impl Default for Poi {
 
 #[cfg(test)]
 mod tests {
-    use super::{SegmentGrid, SPLIT_THRESHOLD};
+    use super::{sort_by_uid_keep_last, SegmentGrid, SPLIT_THRESHOLD};
 
     fn naive_matches(segments: &[[f64; 4]], r: [f64; 4]) -> bool {
         let dist_sq_sqrt = |ax: f64, ay: f64, bx: f64, by: f64| {
@@ -2094,5 +1954,12 @@ mod tests {
             }
         }
         assert!(hits > 100, "expected meaningful hit coverage, got {hits}");
+    }
+
+    #[test]
+    fn last_entry_of_a_repeated_uid_is_kept() {
+        let mut entries = vec![(7, "a"), (3, "b"), (7, "c"), (9, "d"), (7, "e")];
+        sort_by_uid_keep_last(&mut entries, |(uid, _)| *uid);
+        assert_eq!(entries, [(3, "b"), (7, "e"), (9, "d")]);
     }
 }
