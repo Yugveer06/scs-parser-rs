@@ -15,8 +15,11 @@ pub struct ModelDescription {
     pub height: f32,
 }
 
+/// `parse_model_pmg` needs only this many bytes from the start of the file.
+pub const PMG_HEADER_SIZE: usize = 72;
+
 pub fn parse_model_pmg(buffer: &[u8]) -> Result<ModelDescription, String> {
-    if buffer.len() < 72 {
+    if buffer.len() < PMG_HEADER_SIZE {
         return Err("PMG buffer too short".to_string());
     }
 

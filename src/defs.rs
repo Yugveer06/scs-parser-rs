@@ -1,5 +1,5 @@
 use crate::archive::{CombinedEntries, FileEntry};
-use crate::formats::pmg::{parse_model_pmg, ModelDescription};
+use crate::formats::pmg::{parse_model_pmg, ModelDescription, PMG_HEADER_SIZE};
 use crate::formats::ppd::{parse_prefab_ppd, PrefabDescription};
 use crate::sii::{parse_sii_to_json, snake_to_camel};
 use rayon::prelude::*;
@@ -758,7 +758,7 @@ fn process_model_json(
                 eprintln!("warn: could not find pmg file {} for {}", pmg_path, k);
                 return None;
             };
-            match parse_model_pmg(&file.read().ok()?) {
+            match parse_model_pmg(&file.read_start(PMG_HEADER_SIZE).ok()?) {
                 Ok(model) => Some((model_token(k), ModelDescriptionPlus { path, model })),
                 Err(e) => {
                     eprintln!("warn: could not parse pmg file for {}: {}", pmg_path, e);
@@ -1319,6 +1319,45 @@ mod tests {
                 subdirectories: vec![],
             },
         );
+    }
+
+    struct HeaderOnlyEntry(Vec<u8>);
+
+    impl FileEntry for HeaderOnlyEntry {
+        fn read(&self) -> Result<Vec<u8>, String> {
+            Err("the whole mesh was read".to_string())
+        }
+
+        fn read_start(&self, length: usize) -> Result<Vec<u8>, String> {
+            Ok(self.0[..length].to_vec())
+        }
+    }
+
+    #[test]
+    fn building_models_need_only_the_mesh_header() {
+        let mut archive = Entries::new(0);
+        insert_dir(&mut archive, "def/world", &["model.sii"]);
+        insert_file(
+            &mut archive,
+            "def/world/model.sii",
+            "SiiNunit {\n model_def : model.house {\n  model_desc: \"/model/building/house.pmd\"\n }\n}\n",
+            Arc::new(AtomicUsize::new(0)),
+        );
+        let mut mesh = b"\x15gmP".to_vec();
+        mesh.resize(60, 0);
+        mesh.extend(2.0f32.to_le_bytes()); // end of the box
+        mesh.extend(9.0f32.to_le_bytes());
+        mesh.extend(3.0f32.to_le_bytes());
+        mesh.resize(4096, 0xff);
+        archive.files.insert(
+            city64("model/building/house.pmg", 0),
+            Arc::new(HeaderOnlyEntry(mesh)),
+        );
+
+        let entries = CombinedEntries::new(vec![Arc::new(archive)]);
+        let def_data = parse_def_files(&entries, "eut2");
+        let house = &def_data.models["house"].model;
+        assert_eq!((house.end.x, house.end.y, house.height), (2.0, 3.0, 9.0));
     }
 
     #[test]

@@ -14,6 +14,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 const GDEFLATE_TILE_SIZE: usize = 64 * 1024;
+const READ_START_BUFFER_SIZE: usize = 4 * 1024;
 
 thread_local! {
     static GDEFLATE_TILE_BUF: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
@@ -85,8 +86,31 @@ fn decompress_deflate(raw: &[u8], expected_size: usize) -> Result<Vec<u8>, Strin
     }
 }
 
+struct FileRange<'a> {
+    file: &'a File,
+    offset: u64,
+    remaining: usize,
+}
+
+impl Read for FileRange<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let length = buf.len().min(self.remaining);
+        read_exact_at(self.file, &mut buf[..length], self.offset)?;
+        self.offset += length as u64;
+        self.remaining -= length;
+        Ok(length)
+    }
+}
+
 pub trait FileEntry: Send + Sync {
     fn read(&self) -> Result<Vec<u8>, String>;
+
+    /// The first `length` bytes, or the whole file when it is shorter.
+    fn read_start(&self, length: usize) -> Result<Vec<u8>, String> {
+        let mut data = self.read()?;
+        data.truncate(length);
+        Ok(data)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -224,6 +248,31 @@ struct ScsV2FileEntry {
 }
 
 impl FileEntry for ScsV2FileEntry {
+    fn read_start(&self, length: usize) -> Result<Vec<u8>, String> {
+        let stored = FileRange {
+            file: &self.file,
+            offset: self.metadata.offset,
+            remaining: self.metadata.compressed_size as usize,
+        };
+        let mut start = Vec::with_capacity(length);
+        match (self.metadata.compression, &self.image_meta) {
+            (0, None) => stored.take(length as u64).read_to_end(&mut start),
+            (1, None) => {
+                let compressed = BufReader::with_capacity(READ_START_BUFFER_SIZE, stored);
+                flate2::bufread::ZlibDecoder::new(compressed)
+                    .take(length as u64)
+                    .read_to_end(&mut start)
+            }
+            _ => {
+                let mut data = self.read()?;
+                data.truncate(length);
+                return Ok(data);
+            }
+        }
+        .map_err(|e| e.to_string())?;
+        Ok(start)
+    }
+
     fn read(&self) -> Result<Vec<u8>, String> {
         let mut raw = vec![0u8; self.metadata.compressed_size as usize];
         read_exact_at(&self.file, &mut raw, self.metadata.offset).map_err(|e| e.to_string())?;
@@ -899,6 +948,56 @@ mod tests {
 
         assert!(decompress_zlib(b"not-zlib", 16).is_err());
         assert!(decompress_deflate(b"\xff\xff\xff", 16).is_err());
+    }
+
+    #[test]
+    fn read_start_matches_a_full_read_without_touching_the_rest_of_the_file() {
+        let path =
+            std::env::temp_dir().join(format!("scs-parser-read-start-{}.bin", std::process::id()));
+        let mut state = 1u32;
+        let payload: Vec<u8> = std::iter::repeat_with(|| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 24) as u8
+        })
+        .take(100_000)
+        .collect();
+        let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(&payload).unwrap();
+        let zlib = encoder.finish().unwrap();
+        let mut encoder = DeflateEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(&payload).unwrap();
+        let deflate = encoder.finish().unwrap();
+
+        for (compression, stored) in [(0, &payload), (1, &zlib), (2, &deflate)] {
+            let entry = |stored_size: usize| {
+                std::fs::write(&path, [b"skip", &stored[..stored_size]].concat()).unwrap();
+                ScsV2FileEntry {
+                    file: Arc::new(File::open(&path).unwrap()),
+                    metadata: EntryV2Metadata {
+                        offset: 4,
+                        compressed_size: stored.len() as u32,
+                        uncompressed_size: payload.len() as u32,
+                        compression,
+                    },
+                    image_meta: None,
+                }
+            };
+            let whole = entry(stored.len());
+            for length in [0, 1, 72, 50_000, payload.len(), payload.len() + 1] {
+                assert_eq!(
+                    whole.read_start(length).expect("start"),
+                    payload[..length.min(payload.len())],
+                    "compression={compression} length={length}"
+                );
+            }
+            drop(whole);
+            if compression != 2 {
+                let cut_short = entry(8 * 1024);
+                assert!(cut_short.read().is_err());
+                assert_eq!(cut_short.read_start(72).expect("start"), payload[..72]);
+            }
+        }
+        std::fs::remove_file(path).expect("remove temp file");
     }
 
     fn gdeflate_stored_entry(payload: &[u8]) -> Vec<u8> {
