@@ -1,6 +1,6 @@
 [package]
 name = "scs-parser"
-version = "0.1.4"
+version = "0.1.5"
 edition = "2021"
 description = "Parses Euro Truck Simulator 2 and American Truck Simulator archives into map JSON"
 repository = "https://github.com/Yugveer06/scs-parser-rs"
