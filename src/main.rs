@@ -37,6 +37,13 @@ struct Args {
     output_dir: PathBuf,
 
     #[arg(
+        long = "map",
+        value_name = "NAME",
+        help = "Map to read, for mods that add their own map such as grandutopia [default: europe or usa]"
+    )]
+    map: Option<String>,
+
+    #[arg(
         long = "includeDlc",
         default_value_t = false,
         help = "Whether to include DLC map files"
@@ -71,7 +78,7 @@ struct Args {
         long = "probeSurface",
         value_name = "SECTOR_PATH",
         value_delimiter = ',',
-        conflicts_with_all = ["only_defs", "dry_run"],
+        conflicts_with_all = ["only_defs", "dry_run", "map"],
         help = "Export experimental terrain diagnostics for sector paths such as map/europe/sec-0019-0025"
     )]
     probe_surface: Vec<String>,
@@ -201,7 +208,13 @@ fn main() {
 
     let start_time = std::time::Instant::now();
 
-    match map_files::parse_map_files(&game_files, &mod_files, args.only_defs, args.timing) {
+    match map_files::parse_map_files(
+        &game_files,
+        &mod_files,
+        args.map.as_deref(),
+        args.only_defs,
+        args.timing,
+    ) {
         Ok(result) => {
             // Skipped sectors would leave holes in a map that otherwise looks complete.
             let seen = sector::NEWEST_SECTOR_VERSION.load(std::sync::atomic::Ordering::Relaxed);
