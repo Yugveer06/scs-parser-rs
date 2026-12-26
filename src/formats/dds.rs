@@ -12,7 +12,7 @@ pub fn parse_dds(buffer: &[u8], sdf_data: Option<&Vec<Vec<f64>>>) -> Option<Vec<
         return None;
     }
 
-    let _flags = cursor.read_u32::<LittleEndian>().ok()?;
+    let header_flags = cursor.read_u32::<LittleEndian>().ok()?;
     let height = cursor.read_u32::<LittleEndian>().ok()?;
     let width = cursor.read_u32::<LittleEndian>().ok()?;
     let _pitch = cursor.read_u32::<LittleEndian>().ok()?;
@@ -24,6 +24,7 @@ pub fn parse_dds(buffer: &[u8], sdf_data: Option<&Vec<Vec<f64>>>) -> Option<Vec<
     let _pf_size = cursor.read_u32::<LittleEndian>().ok()?;
     let pf_flags = cursor.read_u32::<LittleEndian>().ok()?;
     let four_cc = &buffer[84..88];
+    let bits_per_pixel = u32::from_le_bytes(buffer[88..92].try_into().ok()?);
 
     let (format_str, data_offset) = if four_cc == b"DX10" && buffer.len() >= 148 {
         let dxgi_format = u32::from_le_bytes([buffer[128], buffer[129], buffer[130], buffer[131]]);
@@ -50,6 +51,19 @@ pub fn parse_dds(buffer: &[u8], sdf_data: Option<&Vec<Vec<f64>>>) -> Option<Vec<
     let data = &buffer[data_offset..];
     let w = width as usize;
     let h = height as usize;
+
+    // Textures from HashFS v2 have no header flags, and their rows can be padded.
+    let decode_uncompressed = |bytes_per_pixel: usize| {
+        let mut rgba = if header_flags == 0 {
+            unpack_padded_bgra(data, w, h)
+        } else {
+            unpack_bgra(data, w, h, bytes_per_pixel)?
+        };
+        if let Some(sdf) = sdf_data {
+            apply_sdf(&mut rgba, sdf);
+        }
+        Some(rgba)
+    };
 
     let decode_u32_to_bytes = |u32_slice: &[u32]| -> Vec<u8> {
         let mut out = vec![0u8; u32_slice.len() * 4];
@@ -93,11 +107,11 @@ pub fn parse_dds(buffer: &[u8], sdf_data: Option<&Vec<Vec<f64>>>) -> Option<Vec<
                 texture2ddecoder::decode_bc7(data, w, h, &mut out_u32).ok()?;
                 decode_u32_to_bytes(&out_u32)
             }
-            "BGRA8" => process_uncompressed_bgra(data, w, h, sdf_data),
+            "BGRA8" => decode_uncompressed(4)?,
             _ => return None,
         }
-    } else if (pf_flags & 0x41) == 0x41 {
-        process_uncompressed_bgra(data, w, h, sdf_data)
+    } else if (pf_flags & 0x41) == 0x41 || (pf_flags & 0x40 != 0 && bits_per_pixel == 24) {
+        decode_uncompressed(bits_per_pixel as usize / 8)?
     } else {
         return None;
     };
@@ -131,12 +145,20 @@ fn smoothstep(edge0: f64, edge1: f64, x: f64) -> f64 {
     t * t * (3.0 - 2.0 * t)
 }
 
-fn process_uncompressed_bgra(
-    rgba: &[u8],
-    w: usize,
-    h: usize,
-    sdf_data: Option<&Vec<Vec<f64>>>,
-) -> Vec<u8> {
+fn unpack_bgra(data: &[u8], w: usize, h: usize, bytes_per_pixel: usize) -> Option<Vec<u8>> {
+    if !matches!(bytes_per_pixel, 3 | 4) {
+        return None;
+    }
+    let pixels = data.get(..w * h * bytes_per_pixel)?;
+    Some(
+        pixels
+            .chunks_exact(bytes_per_pixel)
+            .flat_map(|p| [p[2], p[1], p[0], p.get(3).copied().unwrap_or(255)])
+            .collect(),
+    )
+}
+
+fn unpack_padded_bgra(rgba: &[u8], w: usize, h: usize) -> Vec<u8> {
     let width = closest_power_of_2(w);
     let height = closest_power_of_2(h);
 
@@ -170,42 +192,42 @@ fn process_uncompressed_bgra(
     let full_size = 4 * w * h;
     bytes.resize(full_size, 0);
 
-    if let Some(sdf) = sdf_data {
-        if sdf.len() >= 5 {
-            let r_color = &sdf[1];
-            let g_color = &sdf[2];
-            let b_color = &sdf[3];
-            let a_color = &sdf[4];
-            let smoothness = 0.1;
+    bytes
+}
 
-            let calc_color = |dist: f64, rgba: &[f64]| -> [f64; 4] {
-                let smoothed = smoothstep(0.5 - smoothness, 0.5 + smoothness, dist / 255.0) * 255.0;
-                let mut out = [0.0; 4];
-                for k in 0..4.min(rgba.len()) {
-                    let gamma = clamp(rgba[k].powf(1.0 / 2.2), 0.0, 1.0);
-                    out[k] = smoothed * gamma;
-                }
-                out
-            };
+fn apply_sdf(bytes: &mut [u8], sdf: &[Vec<f64>]) {
+    if sdf.len() >= 5 {
+        let r_color = &sdf[1];
+        let g_color = &sdf[2];
+        let b_color = &sdf[3];
+        let a_color = &sdf[4];
+        let smoothness = 0.1;
 
-            for i in (0..bytes.len()).step_by(4) {
-                let r = bytes[i] as f64;
-                let g = bytes[i + 1] as f64;
-                let b = bytes[i + 2] as f64;
-                let a = bytes[i + 3] as f64;
-
-                let c1 = calc_color(r, r_color);
-                let c2 = calc_color(g, g_color);
-                let c3 = calc_color(b, b_color);
-                let c4 = calc_color(a, a_color);
-
-                bytes[i] = clamp(c1[0] + c2[0] + c3[0] + c4[0], 0.0, 255.0) as u8;
-                bytes[i + 1] = clamp(c1[1] + c2[1] + c3[1] + c4[1], 0.0, 255.0) as u8;
-                bytes[i + 2] = clamp(c1[2] + c2[2] + c3[2] + c4[2], 0.0, 255.0) as u8;
-                bytes[i + 3] = clamp(c1[3] + c2[3] + c3[3] + c4[3], 0.0, 255.0) as u8;
+        let calc_color = |dist: f64, rgba: &[f64]| -> [f64; 4] {
+            let smoothed = smoothstep(0.5 - smoothness, 0.5 + smoothness, dist / 255.0) * 255.0;
+            let mut out = [0.0; 4];
+            for k in 0..4.min(rgba.len()) {
+                let gamma = clamp(rgba[k].powf(1.0 / 2.2), 0.0, 1.0);
+                out[k] = smoothed * gamma;
             }
+            out
+        };
+
+        for i in (0..bytes.len()).step_by(4) {
+            let r = bytes[i] as f64;
+            let g = bytes[i + 1] as f64;
+            let b = bytes[i + 2] as f64;
+            let a = bytes[i + 3] as f64;
+
+            let c1 = calc_color(r, r_color);
+            let c2 = calc_color(g, g_color);
+            let c3 = calc_color(b, b_color);
+            let c4 = calc_color(a, a_color);
+
+            bytes[i] = clamp(c1[0] + c2[0] + c3[0] + c4[0], 0.0, 255.0) as u8;
+            bytes[i + 1] = clamp(c1[1] + c2[1] + c3[1] + c4[1], 0.0, 255.0) as u8;
+            bytes[i + 2] = clamp(c1[2] + c2[2] + c3[2] + c4[2], 0.0, 255.0) as u8;
+            bytes[i + 3] = clamp(c1[3] + c2[3] + c3[3] + c4[3], 0.0, 255.0) as u8;
         }
     }
-
-    bytes
 }

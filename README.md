@@ -38,8 +38,16 @@ scs-parser -g "<game folder>" -m "<mods folder>" --includeDlc -o "<output folder
 The game folder is the one that contains `base.scs`. `-m` loads every `.scs` and
 `.zip` file in the mods folder, so keep only the mods you want in it.
 
+Some mods, such as Grand Utopia, add their own map instead of changing the game's.
+Name it with `--map` to read that map:
+
+```sh
+scs-parser -g "<game folder>" -m "<mods folder>" --includeDlc --map grandutopia -o "<output folder>"
+```
+
 | Option | What it does |
 |---|---|
+| `--map <name>` | Read this map instead of the game's own, such as `grandutopia` |
 | `--includeDlc` | Also read the DLC archives |
 | `--onlyDefs` | Only read the definition files, not the map |
 | `--dryRun` | Parse without writing files |
@@ -57,7 +65,8 @@ inspect_archive "<archive.scs>" --read "def/city.sii"
 
 ## Output
 
-Files are named after the map: `europe-*.json` for ETS2 and `usa-*.json` for ATS.
+Files are named after the map: `europe-*.json` for ETS2, `usa-*.json` for ATS, or the
+name given to `--map`.
 Each holds one array. A road looks like this:
 
 ```json
@@ -92,7 +101,6 @@ instead of writing a map with holes.
 
 - When several archives define the same thing, the last file name in alphabetical
   order wins, and mods win over the game. The game itself may choose differently.
-- Some ProMods icons are in a format that is not supported yet. They are skipped.
 - Windows and Linux output can differ in the last digit of some rotations.
 
 Two runs on the same files must give byte-identical output. If they do not, please
