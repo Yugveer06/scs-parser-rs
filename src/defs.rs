@@ -149,6 +149,49 @@ fn parse_in_parallel<T: Send>(
     names.par_iter().filter_map(|name| parse(name)).collect()
 }
 
+/// Paths of the files in `def/<kind>/` and of the `def/<kind>.*` files. The latter usually only
+/// include the former, but can also define units themselves.
+fn unit_file_paths(entries: &CombinedEntries, kind: &str) -> Vec<String> {
+    let files_in = |path: &str| {
+        entries
+            .get_directory(path)
+            .map(|directory| directory.files)
+            .unwrap_or_default()
+    };
+    let list_prefix = format!("{kind}.");
+    let lists = files_in("def")
+        .into_iter()
+        .filter(|name| name.starts_with(&list_prefix))
+        .map(|name| format!("def/{name}"));
+    let directory = format!("def/{kind}");
+    let files = files_in(&directory)
+        .into_iter()
+        .map(|name| format!("{directory}/{name}"));
+    lists
+        .chain(files)
+        .filter(|path| is_sii_file(path))
+        .collect()
+}
+
+fn parse_units(
+    entries: &CombinedEntries,
+    paths: &[String],
+    unit_class: &str,
+    parse: impl Fn(&str, &Value) -> (String, Value) + Sync,
+) -> HashMap<String, Value> {
+    let units_by_file = parse_in_parallel(paths, |path| {
+        let json = read_sii(entries, path)?;
+        let units = json.get(unit_class)?.as_object()?;
+        Some(
+            units
+                .iter()
+                .map(|(name, unit)| parse(name, unit))
+                .collect::<Vec<_>>(),
+        )
+    });
+    units_by_file.into_iter().flatten().collect()
+}
+
 enum WorldDefs {
     Prefabs(HashMap<String, PrefabDescriptionPlus>),
     Models(HashMap<String, ModelDescriptionPlus>, HashSet<String>),
@@ -160,37 +203,31 @@ enum WorldDefs {
 
 pub fn parse_def_files(entries: &CombinedEntries, application: &str) -> DefData {
     let mut def_data = DefData::default();
-    let def_dir = entries.get_directory("def");
-    let _ = def_dir; // not strictly needed; each section handles its own dir
 
     // cities
-    if let Some(city_dir) = entries.get_directory("def/city") {
-        let cities = parse_in_parallel(&city_dir.files, |f| {
-            if !is_sii_file(f)
-                || f.contains("_car.")
-                || f.contains("_bus.")
-                || f.contains("_trailer.")
-                || f.contains("_truck.")
-                || f.contains("_police.")
-                || f.contains("_templates.")
-            {
-                return None;
-            }
-            process_city_json(&read_sii(entries, &format!("def/city/{}", f))?)
-        });
-        def_data.cities.extend(cities);
-    }
+    let mut city_paths = unit_file_paths(entries, "city");
+    city_paths.retain(|path| {
+        ![
+            "_car.",
+            "_bus.",
+            "_trailer.",
+            "_truck.",
+            "_police.",
+            "_templates.",
+        ]
+        .iter()
+        .any(|suffix| path.contains(suffix))
+    });
+    def_data.cities = parse_units(entries, &city_paths, "cityData", process_city);
 
     // companies
+    def_data.companies = parse_units(
+        entries,
+        &unit_file_paths(entries, "company"),
+        "companyPermanent",
+        |name, company| process_company(name, company, entries),
+    );
     if let Some(company_dir) = entries.get_directory("def/company") {
-        let companies = parse_in_parallel(&company_dir.files, |f| {
-            if !is_sii_file(f) {
-                return None;
-            }
-            let json = read_sii(entries, &format!("def/company/{}", f))?;
-            process_company_json(&json, entries)
-        });
-        def_data.companies.extend(companies);
         // dealers: subdirectories without a company def get defaults
         for token in &company_dir.subdirectories {
             if def_data.companies.contains_key(token) {
@@ -215,17 +252,13 @@ pub fn parse_def_files(entries: &CombinedEntries, application: &str) -> DefData 
     }
 
     // ferries
-    if let Some(ferry_dir) = entries.get_directory("def/ferry") {
-        if let Some(ferry_connections) = parse_ferry_connections(entries) {
-            let ferries = parse_in_parallel(&ferry_dir.files, |f| {
-                if !is_sii_file(f) {
-                    return None;
-                }
-                let json = read_sii(entries, &format!("def/ferry/{}", f))?;
-                process_ferry_json(&json, &ferry_connections)
-            });
-            def_data.ferries.extend(ferries);
-        }
+    if let Some(ferry_connections) = parse_ferry_connections(entries) {
+        def_data.ferries = parse_units(
+            entries,
+            &unit_file_paths(entries, "ferry"),
+            "ferryData",
+            |name, ferry| process_ferry(name, ferry, &ferry_connections),
+        );
     }
 
     // countries (+ speed limits)
@@ -406,10 +439,8 @@ pub fn parse_def_files(entries: &CombinedEntries, application: &str) -> DefData 
     def_data
 }
 
-fn process_city_json(obj: &Value) -> Option<(String, Value)> {
-    let city_data = obj.get("cityData")?.as_object()?;
-    let (k, raw) = city_data.iter().next()?;
-    let token = k.trim_start_matches("city.").to_string();
+fn process_city(name: &str, raw: &Value) -> (String, Value) {
+    let token = name.trim_start_matches("city.").to_string();
     let mut out = Map::new();
     out.insert("name".into(), Value::String(as_str(raw.get("cityName"))));
     if let Some(nl) = raw.get("cityNameLocalized") {
@@ -427,7 +458,7 @@ fn process_city_json(obj: &Value) -> Option<(String, Value)> {
         "population".into(),
         Value::Number(Number::from(u32v(raw.get("population")))),
     );
-    Some((token, Value::Object(out)))
+    (token, Value::Object(out))
 }
 
 fn process_country_json(obj: &Value) -> Option<(String, Value)> {
@@ -495,14 +526,8 @@ fn process_speed_limit_json(obj: &Value) -> Option<Value> {
     Some(Value::Object(out))
 }
 
-fn process_company_json(obj: &Value, entries: &CombinedEntries) -> Option<(String, Value)> {
-    let company_permanent = obj.get("companyPermanent")?.as_object()?;
-    let (k, raw_company) = company_permanent.iter().next()?;
-    let parts: Vec<&str> = k.split('.').collect();
-    let company_token = parts
-        .get(2)
-        .map(|s| s.to_string())
-        .unwrap_or_else(|| k.clone());
+fn process_company(name: &str, raw_company: &Value, entries: &CombinedEntries) -> (String, Value) {
+    let company_token = name.split('.').nth(2).unwrap_or(name).to_string();
 
     let mut city_tokens = Vec::new();
     if let Some(editor_dir) =
@@ -571,7 +596,7 @@ fn process_company_json(obj: &Value, entries: &CombinedEntries) -> Option<(Strin
     out.insert("cityTokens".into(), str_obj(&city_tokens));
     out.insert("cargoInTokens".into(), str_obj(&cargo_in_tokens));
     out.insert("cargoOutTokens".into(), str_obj(&cargo_out_tokens));
-    Some((company_token, Value::Object(out)))
+    (company_token, Value::Object(out))
 }
 
 fn parse_ferry_connections(entries: &CombinedEntries) -> Option<HashMap<String, Vec<Value>>> {
@@ -652,18 +677,12 @@ fn parse_ferry_connections(entries: &CombinedEntries) -> Option<HashMap<String, 
     Some(by_start)
 }
 
-fn process_ferry_json(
-    obj: &Value,
+fn process_ferry(
+    name: &str,
+    raw_ferry: &Value,
     connections_by_start: &HashMap<String, Vec<Value>>,
-) -> Option<(String, Value)> {
-    let ferry_data = obj.get("ferryData")?.as_object()?;
-    let (k, raw_ferry) = ferry_data.iter().next()?;
-    let parts: Vec<&str> = k.split('.').collect();
-    let token = parts
-        .get(1)
-        .map(|s| s.to_string())
-        .unwrap_or_else(|| k.clone());
-
+) -> (String, Value) {
+    let token = name.split('.').nth(1).unwrap_or(name).to_string();
     let connections = connections_by_start
         .get(&token)
         .cloned()
@@ -680,7 +699,7 @@ fn process_ferry_json(
         }
     }
     out.insert("connections".into(), Value::Array(connections));
-    Some((token, Value::Object(out)))
+    (token, Value::Object(out))
 }
 
 fn process_prefab_json(
@@ -1281,7 +1300,7 @@ fn json_obj(kv: &[(&str, &str)]) -> Value {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_def_files;
+    use super::{as_str, parse_def_files, HashMap, Value};
     use crate::archive::{CombinedEntries, DirectoryEntry, Entries, FileEntry};
     use crate::ffi::city64;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1450,6 +1469,83 @@ mod tests {
         let combined = CombinedEntries::new(vec![Arc::new(archive)]);
         let defs = parse_def_files(&combined, "eut2");
         assert!(defs.ferries.is_empty());
+    }
+
+    #[test]
+    fn reads_units_defined_directly_in_list_files() {
+        let mut archive = Entries::new(0);
+        let mut add = |directory: &str, files: &[(&str, &str)]| {
+            let names: Vec<&str> = files.iter().map(|(name, _)| *name).collect();
+            insert_dir(&mut archive, directory, &names);
+            for (name, data) in files {
+                let path = format!("{directory}/{name}");
+                let data = format!("SiiNunit {{\n{data}\n}}\n");
+                insert_file(&mut archive, &path, &data, Arc::new(AtomicUsize::new(0)));
+            }
+        };
+        add(
+            "def",
+            &[
+                ("city.sii", "@include \"city/calais.sui\""),
+                (
+                    "city.island.sii",
+                    "city_data : city.north { city_name: \"North\" }
+                     city_data : city.south { city_name: \"South\" }
+                     city_data : city.calais { city_name: \"Not Calais\" }",
+                ),
+                (
+                    "company.island.sii",
+                    "company_permanent : company.permanent.mail { name: \"Mail\" }
+                     company_permanent : company.permanent.farm { name: \"Farm\" }",
+                ),
+                (
+                    "ferry.island.sii",
+                    "ferry_data : ferry.north { ferry_name: \"North\" }",
+                ),
+                (
+                    "city_extra.sii",
+                    "city_data : city.other { city_name: \"Other\" }",
+                ),
+            ],
+        );
+        add(
+            "def/city",
+            &[(
+                "calais.sui",
+                "city_data : city.calais { city_name: \"Calais\" }",
+            )],
+        );
+        add(
+            "def/company/mail/editor",
+            &[("north.sii", "company_def : .north { city: north }")],
+        );
+        add(
+            "def/ferry/connection",
+            &[(
+                "north_calais.sii",
+                "ferry_connection : conn.north.calais { price: 5 }",
+            )],
+        );
+
+        let entries = CombinedEntries::new(vec![Arc::new(archive)]);
+        let defs = parse_def_files(&entries, "eut2");
+
+        let names = |units: &HashMap<String, Value>| {
+            let mut names: Vec<String> = units
+                .iter()
+                .map(|(token, unit)| format!("{token}: {}", as_str(unit.get("name"))))
+                .collect();
+            names.sort();
+            names
+        };
+        assert_eq!(
+            names(&defs.cities),
+            ["calais: Calais", "north: North", "south: South"]
+        );
+        assert_eq!(names(&defs.companies), ["farm: Farm", "mail: Mail"]);
+        assert_eq!(defs.companies["mail"]["cityTokens"][0], "north");
+        assert_eq!(names(&defs.ferries), ["north: North"]);
+        assert_eq!(defs.ferries["north"]["connections"][0]["token"], "calais");
     }
 
     #[test]
