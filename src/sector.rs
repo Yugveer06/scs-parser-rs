@@ -530,18 +530,14 @@ fn decode_company_body(b: &mut Buf) -> Result<(String, String, u64, u64), String
         prefab_uid = b.u64()?;
     }
     let node_uid = b.u64()?;
-    let nodes = b.array_count(|b| {
-        b.u64()?;
-        b.u32()
-    })?;
+    let spawn_points = b.array_count(|b| b.u64())?;
     if version_format() < 900 {
         for _ in 0..5 {
             b.array_count(|b| b.u64())?;
         }
-    }
-    if version_format() > 898 && version_format() < 906 {
-        for _ in 0..nodes.len() {
-            b.u32()?;
+    } else {
+        for _ in 0..spawn_points.len() {
+            b.u32()?; // flags
         }
     }
     Ok((overlay_name, city_name, prefab_uid, node_uid))
@@ -689,7 +685,7 @@ fn decode_sign_body(b: &mut Buf) -> Result<(String, u64, Vec<String>), String> {
     let mut override_boards = Vec::new();
     let mut items = Vec::new();
     if !override_template.is_empty() {
-        if version_format() >= 903 {
+        if version_format() >= 906 {
             override_boards = b.array_count(|b| {
                 let area_name = b.token()?;
                 let flags = b.u8()?;
@@ -839,7 +835,7 @@ fn decode_far_model_body(b: &mut Buf) -> Result<(), String> {
 }
 
 fn decode_curve_body(b: &mut Buf) -> Result<(u64, u64, Vec<(String, String, usize)>), String> {
-    if version_format() < 903 {
+    if version_format() < 907 {
         return decode_single_curve_body(b);
     }
     let start_node_uid = b.u64()?;
@@ -1868,28 +1864,85 @@ mod tests {
     }
 
     #[test]
-    fn curve_before_903_has_one_inline_curve() {
-        let mut body = words(2);
-        body.extend(11u64.to_le_bytes());
-        body.extend(22u64.to_le_bytes());
-        body.extend(words(21));
-        body.extend(2u32.to_le_bytes());
-        body.extend(words(2));
-        let RawBody::Curve {
-            start_node_uid,
-            end_node_uid,
-            subcurves,
-        } = decode_then_marker(901, 44, body)
-        else {
-            panic!("expected a curve");
+    fn company_spawn_points_are_followed_by_their_flags_since_900() {
+        let uids = |uids: &[u64]| {
+            let mut array = (uids.len() as u32).to_le_bytes().to_vec();
+            array.extend(uids.iter().flat_map(|uid| uid.to_le_bytes()));
+            array
         };
-        assert_eq!((start_node_uid, end_node_uid), (11, 22));
-        assert_eq!(subcurves.len(), 1);
-        assert_eq!(subcurves[0].2, 2);
+        let flags = [0xf1u32, 0xf4].map(u32::to_le_bytes).concat();
+        let point_groups = [
+            uids(&[53]),
+            uids(&[]),
+            uids(&[54, 55]),
+            uids(&[]),
+            uids(&[56]),
+        ];
+        for (version, header, after_points) in [
+            (898, [11, 12, 41, 42], point_groups.concat()),
+            (900, [11, 12, 41, 42], flags.clone()),
+            (901, [11, 12, 41, 42], flags.clone()),
+            (903, [12, 41, 11, 42], flags.clone()),
+            (905, [12, 41, 11, 42], flags.clone()),
+            (906, [12, 41, 11, 42], flags.clone()),
+            (907, [12, 41, 11, 42], flags.clone()),
+        ] {
+            let mut body = header.map(u64::to_le_bytes).concat();
+            body.extend(uids(&[51, 52]));
+            body.extend(after_points);
+            let RawBody::Company {
+                overlay_name,
+                city_name,
+                prefab_uid,
+                node_uid,
+            } = decode_then_marker(version, 6, body)
+            else {
+                panic!("expected a company");
+            };
+            assert_eq!((overlay_name.as_str(), city_name.as_str()), ("a", "b"));
+            assert_eq!((prefab_uid, node_uid), (41, 42));
+        }
     }
 
     #[test]
-    fn sign_board_overrides_start_at_903() {
+    fn curves_have_several_subcurves_since_907() {
+        let mut inline_curve = words(2);
+        inline_curve.extend([11u64, 22].map(u64::to_le_bytes).concat());
+        inline_curve.extend(words(21));
+        inline_curve.extend(2u32.to_le_bytes());
+        inline_curve.extend(words(2));
+
+        let mut two_subcurves = [11u64, 22, 0, 0].map(u64::to_le_bytes).concat();
+        two_subcurves.extend(words(1));
+        two_subcurves.extend(0b101u32.to_le_bytes());
+        for height_offset_count in [2, 1] {
+            two_subcurves.extend(words(19));
+            two_subcurves.extend((height_offset_count as u32).to_le_bytes());
+            two_subcurves.extend(words(height_offset_count + 5));
+        }
+
+        for (version, body, height_offset_counts) in [
+            (901, inline_curve.clone(), &[2][..]),
+            (903, inline_curve.clone(), &[2]),
+            (906, inline_curve, &[2]),
+            (907, two_subcurves, &[2, 1]),
+        ] {
+            let RawBody::Curve {
+                start_node_uid,
+                end_node_uid,
+                subcurves,
+            } = decode_then_marker(version, 44, body)
+            else {
+                panic!("expected a curve");
+            };
+            assert_eq!((start_node_uid, end_node_uid), (11, 22));
+            let counts: Vec<usize> = subcurves.iter().map(|(_, _, count)| *count).collect();
+            assert_eq!(counts, height_offset_counts);
+        }
+    }
+
+    #[test]
+    fn sign_board_overrides_start_at_906() {
         let sign = |board_overrides: &[u8]| {
             let mut body = words(2);
             body.extend(33u64.to_le_bytes());
@@ -1908,7 +1961,12 @@ mod tests {
             body
         };
         let one_board = [&1u32.to_le_bytes()[..], &[0; 9]].concat();
-        for (version, body) in [(901, sign(&[])), (907, sign(&one_board))] {
+        for (version, body) in [
+            (901, sign(&[])),
+            (905, sign(&[])),
+            (906, sign(&one_board)),
+            (907, sign(&one_board)),
+        ] {
             let RawBody::Sign {
                 node_uid,
                 text_items,
